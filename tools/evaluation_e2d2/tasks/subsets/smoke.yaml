@@ -1,0 +1,4 @@
+name: smoke
+tasks:
+  - task: hellaswag
+    batch_size: 4

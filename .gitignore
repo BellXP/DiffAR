@@ -1,0 +1,14 @@
+out/
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv
+*.pdf
+.vscode/
+*.egg-info/
+logs/
+*.log
+.DS_Store
+wandb/
+compile_cache/
+*.so

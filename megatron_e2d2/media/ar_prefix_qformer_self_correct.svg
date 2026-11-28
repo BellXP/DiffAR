@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 1280 720" role="img" aria-labelledby="title desc">
+  <title id="title">E2D2 AR Prefix With Clean Latent, Q-Former Compression, and Self-Correction</title>
+  <desc id="desc">One-slide process diagram showing clean tokens compressed by Q-Former, noisy tokens encoded with clean latents, decoder conditioning with encoder clean-stream outputs and AR prefix, prediction, self-correction, and final loss.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto" markerUnits="strokeWidth">
+      <path d="M2,2 L10,6 L2,10 Z" fill="#333333"/>
+    </marker>
+    <style>
+      .title { font: 700 30px Arial, Helvetica, sans-serif; fill: #111111; }
+      .box-title { font: 700 19px Arial, Helvetica, sans-serif; fill: #111111; }
+      .box-text { font: 15px Arial, Helvetica, sans-serif; fill: #333333; }
+      .small { font: 13px Arial, Helvetica, sans-serif; fill: #555555; }
+      .arrow { stroke: #333333; stroke-width: 3; fill: none; marker-end: url(#arrow); }
+      .arrow-soft { stroke: #777777; stroke-width: 2.5; fill: none; marker-end: url(#arrow); }
+      .loop { stroke: #C28A1D; stroke-width: 3.5; fill: none; marker-end: url(#arrow); stroke-dasharray: 8 6; }
+      .data { fill: #E8F1FF; stroke: #4A78C2; stroke-width: 2.5; }
+      .model { fill: #EAF7EA; stroke: #4F9D55; stroke-width: 2.5; }
+      .loopbox { fill: #FFF3D6; stroke: #C28A1D; stroke-width: 2.5; }
+      .loss { fill: #FCE8E8; stroke: #B94A48; stroke-width: 2.5; }
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="1280" height="720" fill="#FFFFFF"/>
+  <text x="640" y="52" text-anchor="middle" class="title">E2D2 Methodology: Q-Former Clean Stream + AR Prefix + Self-Correction</text>
+
+  <rect x="60" y="140" rx="18" ry="18" width="180" height="100" class="data"/>
+  <text x="150" y="178" text-anchor="middle" class="box-title">Clean Tokens</text>
+  <text x="150" y="204" text-anchor="middle" class="box-text">ground truth x</text>
+
+  <rect x="320" y="85" rx="18" ry="18" width="230" height="120" class="model"/>
+  <text x="435" y="128" text-anchor="middle" class="box-title">Q-Former Compression</text>
+  <text x="435" y="155" text-anchor="middle" class="box-text">clean stream only</text>
+  <text x="435" y="180" text-anchor="middle" class="box-text">length L to L/r latents</text>
+
+  <rect x="320" y="260" rx="18" ry="18" width="230" height="110" class="data"/>
+  <text x="435" y="300" text-anchor="middle" class="box-title">Corrupt / Mask</text>
+  <text x="435" y="327" text-anchor="middle" class="box-text">noisy tokens z</text>
+  <text x="435" y="350" text-anchor="middle" class="box-text">within diffusion blocks</text>
+
+  <rect x="630" y="160" rx="18" ry="18" width="220" height="135" class="model"/>
+  <text x="740" y="203" text-anchor="middle" class="box-title">E2D2 Encoder</text>
+  <text x="740" y="232" text-anchor="middle" class="box-text">input:</text>
+  <text x="740" y="256" text-anchor="middle" class="box-text">[clean latents | noisy tokens]</text>
+
+  <rect x="935" y="120" rx="18" ry="18" width="250" height="165" class="model"/>
+  <text x="1060" y="162" text-anchor="middle" class="box-title">Decoder</text>
+  <text x="1060" y="190" text-anchor="middle" class="box-text">ar_prefix_with_clean_latent</text>
+  <text x="1060" y="220" text-anchor="middle" class="box-text">queries: noisy encoder output</text>
+  <text x="1060" y="244" text-anchor="middle" class="box-text">KV: clean encoder output + AR prefix</text>
+
+  <rect x="650" y="430" rx="18" ry="18" width="210" height="95" class="data"/>
+  <text x="755" y="465" text-anchor="middle" class="box-title">First-Pass Prediction</text>
+  <text x="755" y="493" text-anchor="middle" class="box-text">y_pred</text>
+
+  <rect x="310" y="445" rx="18" ry="18" width="290" height="140" class="loopbox"/>
+  <text x="455" y="486" text-anchor="middle" class="box-title">Self-Correction</text>
+  <text x="455" y="514" text-anchor="middle" class="box-text">second forward pass</text>
+  <text x="455" y="538" text-anchor="middle" class="box-text">noisy input = y_pred</text>
+  <text x="455" y="562" text-anchor="middle" class="box-text">prefix = clean label / y_pred</text>
+
+  <rect x="955" y="440" rx="18" ry="18" width="230" height="115" class="loss"/>
+  <text x="1070" y="480" text-anchor="middle" class="box-title">Training Objective</text>
+  <text x="1070" y="509" text-anchor="middle" class="box-text">denoising loss</text>
+  <text x="1070" y="533" text-anchor="middle" class="box-text">+ lambda correction loss</text>
+
+  <path d="M240 178 C270 160, 285 145, 320 145" class="arrow"/>
+  <path d="M240 208 C275 235, 290 300, 320 315" class="arrow"/>
+  <path d="M550 145 C595 145, 600 188, 630 205" class="arrow"/>
+  <path d="M550 315 C595 315, 600 260, 630 250" class="arrow"/>
+  <path d="M850 225 C890 225, 895 205, 935 205" class="arrow"/>
+  <text x="890" y="190" text-anchor="middle" class="small">encoder outputs</text>
+  <path d="M150 240 C155 390, 865 395, 935 245" class="arrow-soft"/>
+  <text x="530" y="406" text-anchor="middle" class="small">AR clean prefix</text>
+
+  <path d="M1060 285 C1050 365, 895 435, 860 470" class="arrow"/>
+  <path d="M650 490 C625 500, 620 510, 600 515" class="arrow"/>
+  <path d="M455 445 C455 405, 620 347, 740 295" class="loop"/>
+  <text x="558" y="410" text-anchor="middle" class="small">re-run encoder + decoder</text>
+  <path d="M860 490 C895 490, 920 493, 955 498" class="arrow"/>
+</svg>
