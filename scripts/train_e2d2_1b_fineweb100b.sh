@@ -13,9 +13,9 @@ export NVTE_ALLOW_NONDETERMINISTIC_ALGO=${NVTE_ALLOW_NONDETERMINISTIC_ALGO:-1}
 export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
 
 PROJECT_ROOT="${PROJECT_ROOT:-}"
-: "${PROJECT_ROOT:?Set PROJECT_ROOT to the DiffAR repository checkout (see README Path mapping)}"
+: "${PROJECT_ROOT:?Set PROJECT_ROOT to the DiffAR repository checkout (see README, Quickstart)}"
 MEGATRON_ROOT="${MEGATRON_ROOT:-${PROJECT_ROOT}/third_party/Megatron-LM}"
-: "${MEGATRON_ROOT:?Set MEGATRON_ROOT to the Megatron-LM checkout (see README Path mapping)}"
+: "${MEGATRON_ROOT:?Set MEGATRON_ROOT to the Megatron-LM checkout (see README, Quickstart)}"
 EMERGING_OPTIMIZERS_ROOT="${EMERGING_OPTIMIZERS_ROOT:-${PROJECT_ROOT}/third_party/Emerging-Optimizers}"
 TRAIN_DTYPE=${TRAIN_DTYPE:-bf16}
 case "${TRAIN_DTYPE}" in
@@ -57,12 +57,12 @@ if [[ "${TRAIN_DTYPE}" == "fp8" && "${E2D2_ATTENTION_BACKEND}" == "magi" ]]; the
 fi
 MAGI_ROOT="${MAGI_ROOT:-}"
 if [[ "${E2D2_ATTENTION_BACKEND}" == "magi" ]]; then
-  : "${MAGI_ROOT:?Set MAGI_ROOT to the MagiAttention checkout (see README Path mapping)}"
+  : "${MAGI_ROOT:?Set MAGI_ROOT to the MagiAttention checkout (see README, Quickstart)}"
   VENV_ROOT="${VENV_ROOT:-${VENV_PATH:-${MAGI_ROOT}/.venv-e2d2}}"
 else
   VENV_ROOT="${VENV_ROOT:-${VENV_PATH:-}}"
 fi
-: "${VENV_ROOT:?Set VENV_ROOT to the Python virtual environment (see README Path mapping)}"
+: "${VENV_ROOT:?Set VENV_ROOT to the Python virtual environment (see README, Quickstart)}"
 PYTHON=${PYTHON:-${VENV_ROOT}/bin/python}
 TORCHRUN=${TORCHRUN:-${VENV_ROOT}/bin/torchrun}
 if [[ -x "${TORCHRUN}" ]]; then
@@ -72,7 +72,7 @@ else
 fi
 
 DATA_BIN="${DATA_BIN:-}"
-: "${DATA_BIN:?Set DATA_BIN to the FineWeb-Edu 100B Megatron .bin prefix (see README Path mapping)}"
+: "${DATA_BIN:?Set DATA_BIN to the FineWeb-Edu 100B Megatron .bin prefix (see README, Quickstart)}"
 DATA_PREFIX=${DATA_PREFIX:-${DATA_BIN%.bin}}
 if [[ ! -f "${DATA_PREFIX}.bin" || ! -f "${DATA_PREFIX}.idx" ]]; then
   echo "Missing dataset files: ${DATA_PREFIX}.bin/.idx" >&2

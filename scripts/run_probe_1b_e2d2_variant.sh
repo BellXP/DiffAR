@@ -22,20 +22,20 @@ REFRESH=${REFRESH:-block}
 CRSTEPS=${CRSTEPS:-16}
 
 PYTHON="${PYTHON:-}"
-[[ -n "${PYTHON}" ]] || PYTHON="${VENV_ROOT:-${VENV_PATH:?Set PYTHON, VENV_ROOT or VENV_PATH to the Python interpreter (see README Path mapping)}}/bin/python"
-: "${MEGATRON_ROOT:?Set MEGATRON_ROOT to the Megatron-LM checkout (see README Path mapping)}"
+[[ -n "${PYTHON}" ]] || PYTHON="${VENV_ROOT:-${VENV_PATH:?Set PYTHON, VENV_ROOT or VENV_PATH to the Python interpreter (see README, Quickstart)}}/bin/python"
+: "${MEGATRON_ROOT:?Set MEGATRON_ROOT to the Megatron-LM checkout (see README, Quickstart)}"
 MAGI_ROOT="${MAGI_ROOT:-}"
-: "${MAGI_ROOT:?Set MAGI_ROOT to the MagiAttention checkout (see README Path mapping)}"
+: "${MAGI_ROOT:?Set MAGI_ROOT to the MagiAttention checkout (see README, Quickstart)}"
 export PYTHONPATH="${MEGATRON_ROOT}:${MAGI_ROOT}:${PYTHONPATH:-}"
 HF_HOME="${HF_HOME:-${HF_HUB_CACHE:+$(dirname "${HF_HUB_CACHE}")}}"
-: "${HF_HOME:?Set HF_HOME to the Hugging Face cache (see README Path mapping)}"
+: "${HF_HOME:?Set HF_HOME to the Hugging Face cache (see README, Quickstart)}"
 export HF_HOME
-TOK="${TOK:-${TOKENIZER_MODEL:?Set TOKENIZER_MODEL to the LLaMA tokenizer snapshot directory (see README Path mapping)}}"
+TOK="${TOK:-${TOKENIZER_MODEL:?Set TOKENIZER_MODEL to the LLaMA tokenizer snapshot directory (see README, Quickstart)}}"
 export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 export CUDA_VISIBLE_DEVICES=${GPU}
 
 ROOT="${ROOT:-}"
-: "${ROOT:?Set ROOT to the DiffAR repository checkout (see README Path mapping)}"
+: "${ROOT:?Set ROOT to the DiffAR repository checkout (see README, Quickstart)}"
 CKPT_DIR=${CKPT_DIR:-${ROOT}/out/e2d2_e9d10_bs128_${VARIANT}/checkpoints}
 MEGATRON_ROOT="${MEGATRON_ROOT:-${MEGATRON_PATH:-${ROOT}/third_party/Megatron-LM}}"
 case "${VARIANT}" in

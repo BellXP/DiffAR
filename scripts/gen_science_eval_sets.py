@@ -50,7 +50,7 @@ def main():
     # LLaMA tokenizer snapshot for the audit: TOKENIZER_MODEL, else <HF_HOME>/hub/<snapshot>.
     tokenizer_model = os.environ.get("TOKENIZER_MODEL") or os.environ.get("HF_HOME", "")
     if not tokenizer_model:
-        raise SystemExit("Set TOKENIZER_MODEL or HF_HOME to the LLaMA tokenizer location (see README Path mapping)")
+        raise SystemExit("Set TOKENIZER_MODEL or HF_HOME to the LLaMA tokenizer location (see README, Quickstart)")
     if "snapshots" not in tokenizer_model:
         tokenizer_model = os.path.join(
             tokenizer_model, "hub", "models--huggyllama--llama-7b", "snapshots", "4782ad278652c7c71b72204d462d6d01eaaf7549"

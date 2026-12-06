@@ -27,20 +27,20 @@ if [[ "${E2D2_PARALLEL_DECODE}" == "1" ]]; then
 fi
 
 PYTHON="${PYTHON:-}"
-[[ -n "${PYTHON}" ]] || PYTHON="${VENV_ROOT:-${VENV_PATH:?Set PYTHON, VENV_ROOT or VENV_PATH to the Python interpreter (see README Path mapping)}}/bin/python"
+[[ -n "${PYTHON}" ]] || PYTHON="${VENV_ROOT:-${VENV_PATH:?Set PYTHON, VENV_ROOT or VENV_PATH to the Python interpreter (see README, Quickstart)}}/bin/python"
 ROOT="${ROOT:-}"
-: "${ROOT:?Set ROOT to the DiffAR repository checkout (see README Path mapping)}"
+: "${ROOT:?Set ROOT to the DiffAR repository checkout (see README, Quickstart)}"
 # repo root on PYTHONPATH: the e2d2 probe imports megatron_e2d2 from the checkout, and
 # the queue runs specs with cwd = its own checkout root, so cwd-implicit import is gone.
 MEGATRON_ROOT="${MEGATRON_ROOT:-${MEGATRON_PATH:-${ROOT}/third_party/Megatron-LM}}"
-: "${MEGATRON_ROOT:?Set MEGATRON_ROOT to the Megatron-LM checkout (see README Path mapping)}"
+: "${MEGATRON_ROOT:?Set MEGATRON_ROOT to the Megatron-LM checkout (see README, Quickstart)}"
 export PYTHONPATH="${MEGATRON_ROOT}:${ROOT}:${PYTHONPATH:-}"
 # Triton/inductor compile caches are left at torch defaults (TRITON_CACHE_DIR / TORCHINDUCTOR_CACHE_DIR
 # may be exported by the caller, e.g. to a warm shared mount).
 HF_HOME="${HF_HOME:-${HF_HUB_CACHE:+$(dirname "${HF_HUB_CACHE}")}}"
-: "${HF_HOME:?Set HF_HOME to the Hugging Face cache (see README Path mapping)}"
+: "${HF_HOME:?Set HF_HOME to the Hugging Face cache (see README, Quickstart)}"
 export HF_HOME
-TOK="${TOK:-${TOKENIZER_MODEL:?Set TOKENIZER_MODEL to the LLaMA tokenizer snapshot directory (see README Path mapping)}}"
+TOK="${TOK:-${TOKENIZER_MODEL:?Set TOKENIZER_MODEL to the LLaMA tokenizer snapshot directory (see README, Quickstart)}}"
 export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 if [[ -n "${GPU}" ]]; then export CUDA_VISIBLE_DEVICES=${GPU}; fi
 

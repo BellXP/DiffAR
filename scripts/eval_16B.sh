@@ -11,7 +11,7 @@
 set -euo pipefail
 
 ROOT="${ROOT:-}"
-: "${ROOT:?Set ROOT to the DiffAR repository checkout (see README Path mapping)}"
+: "${ROOT:?Set ROOT to the DiffAR repository checkout (see README, Quickstart)}"
 cd "${ROOT}"
 
 PROJECT_ROOT="${PROJECT_ROOT:-${ROOT}}"

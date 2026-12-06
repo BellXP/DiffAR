@@ -12,11 +12,11 @@ set -euo pipefail
 # -----------------------------------------------------------------------------
 
 PROJECT_ROOT="${PROJECT_ROOT:-}"
-: "${PROJECT_ROOT:?Set PROJECT_ROOT to the DiffAR repository checkout (see README Path mapping)}"
+: "${PROJECT_ROOT:?Set PROJECT_ROOT to the DiffAR repository checkout (see README, Quickstart)}"
 VENV_PATH="${VENV_PATH:-${VENV_ROOT:-}}"
-: "${VENV_PATH:?Set VENV_PATH to the Python virtual environment (see README Path mapping)}"
+: "${VENV_PATH:?Set VENV_PATH to the Python virtual environment (see README, Quickstart)}"
 MEGATRON_ROOT="${MEGATRON_ROOT:-${MEGATRON_PATH:-${PROJECT_ROOT}/third_party/Megatron-LM}}"
-: "${MEGATRON_ROOT:?Set MEGATRON_ROOT to the Megatron-LM checkout (see README Path mapping)}"
+: "${MEGATRON_ROOT:?Set MEGATRON_ROOT to the Megatron-LM checkout (see README, Quickstart)}"
 EMERGING_OPTIMIZERS_ROOT="${EMERGING_OPTIMIZERS_ROOT:-${PROJECT_ROOT}/third_party/Emerging-Optimizers}"
 
 if [[ ! -d "${VENV_PATH}" ]]; then
@@ -57,7 +57,7 @@ export CUDA_DEVICE_MAX_CONNECTIONS="${CUDA_DEVICE_MAX_CONNECTIONS:-1}"
 export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-eth0}"
 
 HF_HOME="${HF_HOME:-${HF_HUB_CACHE:+$(dirname "${HF_HUB_CACHE}")}}"
-: "${HF_HOME:?Set HF_HOME to the Hugging Face cache (see README Path mapping)}"
+: "${HF_HOME:?Set HF_HOME to the Hugging Face cache (see README, Quickstart)}"
 export HF_HOME
 export HF_HUB_CACHE="${HF_HUB_CACHE:-${HF_HOME}/hub}"
 export HF_DATASETS_CACHE="${HF_DATASETS_CACHE:-${HF_HOME}/datasets}"

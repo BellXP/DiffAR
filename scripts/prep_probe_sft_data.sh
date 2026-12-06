@@ -8,15 +8,15 @@ set -euo pipefail
 TASK=${1:?task}
 N_DOCS=${2:-520000}
 ROOT="${ROOT:-}"
-: "${ROOT:?Set ROOT to the DiffAR repository checkout (see README Path mapping)}"
+: "${ROOT:?Set ROOT to the DiffAR repository checkout (see README, Quickstart)}"
 DATA_DIR=${ROOT}/out/sft_r12/data
 PY="${PY:-${PYTHON:-}}"
-: "${PY:?Set PY to the Python interpreter for the corpus generators (see README Path mapping)}"
+: "${PY:?Set PY to the Python interpreter for the corpus generators (see README, Quickstart)}"
 SFT_PY="${SFT_PY:-}"
-[[ -n "${SFT_PY}" ]] || SFT_PY="${VENV_ROOT:-${VENV_PATH:?Set SFT_PY, VENV_ROOT or VENV_PATH to the venv Python interpreter (see README Path mapping)}}/bin/python"
-TOK="${TOK:-${TOKENIZER_MODEL:?Set TOKENIZER_MODEL to the LLaMA tokenizer snapshot directory (see README Path mapping)}}"
+[[ -n "${SFT_PY}" ]] || SFT_PY="${VENV_ROOT:-${VENV_PATH:?Set SFT_PY, VENV_ROOT or VENV_PATH to the venv Python interpreter (see README, Quickstart)}}/bin/python"
+TOK="${TOK:-${TOKENIZER_MODEL:?Set TOKENIZER_MODEL to the LLaMA tokenizer snapshot directory (see README, Quickstart)}}"
 MEGATRON_ROOT="${MEGATRON_ROOT:-${MEGATRON_PATH:-${ROOT}/third_party/Megatron-LM}}"
-: "${MEGATRON_ROOT:?Set MEGATRON_ROOT to the Megatron-LM checkout (see README Path mapping)}"
+: "${MEGATRON_ROOT:?Set MEGATRON_ROOT to the Megatron-LM checkout (see README, Quickstart)}"
 export PYTHONPATH="${MEGATRON_ROOT}:${PYTHONPATH:-}"
 
 GEN_SRC=${ROOT}/out/sft_r12/${TASK}_sft_src.jsonl

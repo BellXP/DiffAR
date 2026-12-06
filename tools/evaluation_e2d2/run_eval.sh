@@ -119,9 +119,9 @@ parse_args() {
 }
 
 validate_environment() {
-    : "${PROJECT_ROOT:?Set PROJECT_ROOT to the DiffAR repository checkout (see README Path mapping)}"
-    : "${VENV_PATH:?Set VENV_PATH to the Python virtual environment (see README Path mapping)}"
-    : "${MEGATRON_ROOT:?Set MEGATRON_ROOT to the Megatron-LM checkout (see README Path mapping)}"
+    : "${PROJECT_ROOT:?Set PROJECT_ROOT to the DiffAR repository checkout (see README, Quickstart)}"
+    : "${VENV_PATH:?Set VENV_PATH to the Python virtual environment (see README, Quickstart)}"
+    : "${MEGATRON_ROOT:?Set MEGATRON_ROOT to the Megatron-LM checkout (see README, Quickstart)}"
     if [[ ! -d "${PROJECT_ROOT}" ]]; then
         echo "ERROR: PROJECT_ROOT not found: ${PROJECT_ROOT}" >&2
         exit 1
@@ -146,7 +146,7 @@ configure_runtime_env() {
     if [[ -d "${EMERGING_OPTIMIZERS_ROOT}" ]]; then
         export PYTHONPATH="${EMERGING_OPTIMIZERS_ROOT}:${PYTHONPATH}"
     fi
-    : "${HF_HOME:?Set HF_HOME to the Hugging Face cache (see README Path mapping)}"
+    : "${HF_HOME:?Set HF_HOME to the Hugging Face cache (see README, Quickstart)}"
     export HF_HOME
     export HF_HUB_CACHE="${HF_HUB_CACHE:-${HF_HOME}/hub}"
     export HF_DATASETS_CACHE="${HF_DATASETS_CACHE:-${HF_HOME}/datasets}"

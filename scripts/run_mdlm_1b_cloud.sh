@@ -9,7 +9,7 @@
 #   => expect ~2.5-3.5 days on 64 GPUs at 30-50% MFU
 #
 # Prereqs (cloud side):
-#   1. sync this repo (comp-block-diffusion) — MDLM patch is self-contained:
+#   1. sync this repository — the MDLM baseline is self-contained:
 #      model.py (mdlm_no_decoder config + forward branch), pretrain_e2d2_ar.py
 #      (--e2d2-mdlm-no-decoder arg). Local smoke passed (30 iters, loss 10.7->4.1).
 #   2. data present at $DATA_PATH (indexed .bin/.idx prefix).
@@ -33,20 +33,20 @@ if ! [[ "${NODE_RANK}" =~ ^[0-9]+$ ]] || [[ "${NODE_RANK}" -ge "${NUM_NODES}" ]]
 fi
 
 REPO="${REPO:-}"          # repo checkout
-: "${REPO:?Set REPO to the DiffAR repository checkout (see README Path mapping)}"
+: "${REPO:?Set REPO to the DiffAR repository checkout (see README, Quickstart)}"
 DATA_PATH="${DATA_PATH:-}"
-: "${DATA_PATH:?Set DATA_PATH to the indexed FineWeb-Edu 100B dataset prefix (see README Path mapping)}"
-TOK="${TOK:-${TOKENIZER_MODEL:?Set TOKENIZER_MODEL to the LLaMA tokenizer snapshot directory (see README Path mapping)}}"
+: "${DATA_PATH:?Set DATA_PATH to the indexed FineWeb-Edu 100B dataset prefix (see README, Quickstart)}"
+TOK="${TOK:-${TOKENIZER_MODEL:?Set TOKENIZER_MODEL to the LLaMA tokenizer snapshot directory (see README, Quickstart)}}"
 SAVE="${SAVE:-${REPO}/out/mdlm_1b_fineweb100b/checkpoints}"
 CACHE="${CACHE:-${REPO}/out/mdlm_1b_fineweb100b/data_cache}"
 PYTHON="${PYTHON:-}"
-[[ -n "${PYTHON}" ]] || PYTHON="${VENV_ROOT:-${VENV_PATH:?Set PYTHON, VENV_ROOT or VENV_PATH to the Python interpreter (see README Path mapping)}}/bin/python"
+[[ -n "${PYTHON}" ]] || PYTHON="${VENV_ROOT:-${VENV_PATH:?Set PYTHON, VENV_ROOT or VENV_PATH to the Python interpreter (see README, Quickstart)}}/bin/python"
 
 MEGATRON_ROOT="${MEGATRON_ROOT:-${MEGATRON_PATH:-${REPO}/third_party/Megatron-LM}}"
-: "${MEGATRON_ROOT:?Set MEGATRON_ROOT to the Megatron-LM checkout (see README Path mapping)}"
+: "${MEGATRON_ROOT:?Set MEGATRON_ROOT to the Megatron-LM checkout (see README, Quickstart)}"
 export PYTHONPATH="${MEGATRON_ROOT}:${REPO}:${PYTHONPATH:-}"
 HF_HOME="${HF_HOME:-${HF_HUB_CACHE:+$(dirname "${HF_HUB_CACHE}")}}"
-: "${HF_HOME:?Set HF_HOME to the Hugging Face cache (see README Path mapping)}"
+: "${HF_HOME:?Set HF_HOME to the Hugging Face cache (see README, Quickstart)}"
 export HF_HOME
 export CUDA_DEVICE_MAX_CONNECTIONS=1
 cd "${REPO}"

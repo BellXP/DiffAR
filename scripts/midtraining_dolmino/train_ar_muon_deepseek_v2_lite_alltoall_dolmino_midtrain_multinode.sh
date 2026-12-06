@@ -7,13 +7,13 @@ set -euo pipefail
 
 DEEPSEEK_ROOT="${DEEPSEEK_ROOT:-}"
 PROJECT_ROOT="${PROJECT_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
-: "${DEEPSEEK_ROOT:?Set DEEPSEEK_ROOT to the DeepSeek training repository (see README Path mapping)}"
+: "${DEEPSEEK_ROOT:?Set DEEPSEEK_ROOT to the DeepSeek training repository (see README, Quickstart)}"
 VENV_PATH="${VENV_PATH:-${VENV_ROOT:-${DEEPSEEK_ROOT}/.venv}}"
-: "${VENV_PATH:?Set VENV_PATH to the Python virtual environment (see README Path mapping)}"
+: "${VENV_PATH:?Set VENV_PATH to the Python virtual environment (see README, Quickstart)}"
 MEGATRON_PATH="${MEGATRON_PATH:-${MEGATRON_ROOT:-${PROJECT_ROOT}/third_party/Megatron-LM}}"
-: "${MEGATRON_PATH:?Set MEGATRON_PATH to the Megatron-LM checkout (see README Path mapping)}"
+: "${MEGATRON_PATH:?Set MEGATRON_PATH to the Megatron-LM checkout (see README, Quickstart)}"
 DEEPSEEK_HF_CACHE="${DEEPSEEK_HF_CACHE:-${HF_HUB_CACHE:-${HF_HOME:+${HF_HOME}/hub}}}"
-: "${DEEPSEEK_HF_CACHE:?Set DEEPSEEK_HF_CACHE (or HF_HOME) to the Hugging Face hub cache holding the DeepSeek-V3 tokenizer (see README Path mapping)}"
+: "${DEEPSEEK_HF_CACHE:?Set DEEPSEEK_HF_CACHE (or HF_HOME) to the Hugging Face hub cache holding the DeepSeek-V3 tokenizer (see README, Quickstart)}"
 NODE_RANK="${NODE_RANK:-0}"
 
 OUTPUT_DIR="${OUTPUT_DIR:-${DEEPSEEK_ROOT}/outputs/dolma3-muon-dolmino-100b-midtrain}"
@@ -86,12 +86,13 @@ if [[ ! -f "${MEGATRON_PATH}/pretrain_gpt.py" ]]; then
 fi
 
 MOCK_DATA="${MOCK_DATA:-0}"
-DATA_ROOT="${DATA_ROOT:-/public/datasets/megatron_format/03_binary/DeepSeek-V3+dolma3_dolmino_mix-100B-1125}"
+DATA_ROOT="${DATA_ROOT:-}"
 DATA_CACHE_PATH="${DATA_CACHE_PATH:-${OUTPUT_DIR}/data_cache}"
 if is_enabled "${MOCK_DATA}"; then
   DATA_PREFIXES=("${MOCK_DATA_PREFIX:-mock}")
   echo "MOCK_DATA=1; skipping dataset shard scan."
 else
+  : "${DATA_ROOT:?Set DATA_ROOT to the Megatron indexed dataset directory (see README, Quickstart)}"
   if [[ ! -d "${DATA_ROOT}" ]]; then
     echo "Missing dataset directory: ${DATA_ROOT}" >&2
     echo "Run scripts/midtraining_dolmino/prepare_dolmino_megatron_data.sh first, or set DATA_ROOT." >&2

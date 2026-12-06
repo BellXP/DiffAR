@@ -1,8 +1,13 @@
-# Megatron E2D2-AR Frontend
+# DiffAR Megatron-LM Frontend
 
-This directory ports `nanoGPT/model_e2d2_ar.py` and `nanoGPT/train_e2d2_ar.py` to a Megatron-LM frontend while keeping the E2D2-AR training semantics:
+This directory is the Megatron-LM frontend of DiffAR (`megatron_e2d2`; see Naming in the top-level
+README). Paths below use `REPO` (the repository checkout),
+`MEGATRON_ROOT` (the Megatron-LM checkout, default `$REPO/third_party/Megatron-LM`) and `DATA` (the
+directory holding the LLaMA-tokenized `fineweb_edu_100b_llama.{bin,idx}`).
 
-- encoder input is the fused `[clean | noisy]` stream with E2D2 block attention;
+The frontend keeps the DiffAR training semantics:
+
+- encoder input is the fused `[clean | noisy]` stream with DiffAR block attention;
 - decoder input is shifted right inside every diffusion block for teacher forcing;
 - decoder attention uses one fused key/value context `[encoder_hidden | decoder_hidden]`;
 - noisy tokens are sampled per block with at least one mask per block;
@@ -15,27 +20,27 @@ The implementation lives outside `Megatron-LM` and imports Megatron-Core as a ba
 ## Files
 
 - `pretrain_e2d2_ar.py`: Megatron `pretrain()` entrypoint.
-- `model.py`: E2D2-AR Megatron-Core model and custom fused decoder layer.
+- `model.py`: DiffAR Megatron-Core model and custom fused decoder layer.
 - `hf_checkpoint.py`: safetensors checkpoint backend (`safetensors_dist`) for the released weights; `install()` runs on `import megatron_e2d2` (see below).
-- `masks.py`: E2D2 block masks for dense Megatron attention and MagiAttention ranges.
+- `masks.py`: DiffAR block masks for dense Megatron attention and MagiAttention ranges.
 - `data.py`: JSONL/memmap datasets plus teacher-forcing and noisy-mask transforms.
-- `../scripts/train_megatron_e2d2_ar_fineweb.sh`: example launch using `/<user>/code/baby-moe-training/data`.
-- `../scripts/benchmark_magi_e2d2_attention.py`: dense-vs-Magi attention correctness/timing microbenchmark.
+- `$REPO/scripts/train_megatron_e2d2_ar_fineweb.sh`: example launch (data under `$DATA`).
+- `$REPO/scripts/benchmark_magi_e2d2_attention.py`: dense-vs-Magi attention correctness/timing microbenchmark.
 
 ## Example
 
 ```bash
-bash /<user>/code/comp-block-diffusion/scripts/train_megatron_e2d2_ar_fineweb.sh
+bash $REPO/scripts/train_megatron_e2d2_ar_fineweb.sh
 ```
 
 For the matched 1B / 100B-token FineWeb-Edu experiments:
 
 ```bash
-bash /<user>/code/comp-block-diffusion/scripts/train_e2d2_1b_fineweb100b.sh
-bash /<user>/code/comp-block-diffusion/scripts/train_gpt_1b_fineweb100b.sh
+bash $REPO/scripts/train_e2d2_1b_fineweb100b.sh
+bash $REPO/scripts/train_gpt_1b_fineweb100b.sh
 ```
 
-Both scripts use LLaMA-tokenized `/<user>/code/baby-moe-training/data/fineweb_edu_100b_llama.{bin,idx}`. The E2D2 run uses 14 encoder layers plus 5 decoder layers; the GPT baseline uses 19 decoder-only layers. The remaining model dimensions, tied embedding setup, padded vocab size, optimizer, batch, and token budget are matched.
+Both scripts use the LLaMA-tokenized `$DATA/fineweb_edu_100b_llama.{bin,idx}` (`DATA_BIN`). The DiffAR run uses 9 encoder layers plus 10 decoder layers (the main 1B configuration); the GPT baseline uses 19 decoder-only layers. The remaining model dimensions, tied embedding setup, padded vocab size, optimizer, batch, and token budget are matched.
 
 ## FP8 Training
 
@@ -47,20 +52,20 @@ high-precision training state and append Megatron FP8 flags such as
 
 ```bash
 TRAIN_DTYPE=fp8 E2D2_ATTENTION_BACKEND=dense \
-bash /<user>/code/comp-block-diffusion/scripts/train_megatron_e2d2_ar_fineweb.sh
+bash $REPO/scripts/train_megatron_e2d2_ar_fineweb.sh
 
 TRAIN_DTYPE=fp8 E2D2_ATTENTION_BACKEND=flex \
-bash /<user>/code/comp-block-diffusion/scripts/train_megatron_e2d2_ar_fineweb.sh
+bash $REPO/scripts/train_megatron_e2d2_ar_fineweb.sh
 ```
 
 For matched 1B experiments:
 
 ```bash
 TRAIN_DTYPE=fp8 E2D2_ATTENTION_BACKEND=flex \
-bash /<user>/code/comp-block-diffusion/scripts/train_e2d2_1b_fineweb100b.sh
+bash $REPO/scripts/train_e2d2_1b_fineweb100b.sh
 
 TRAIN_DTYPE=fp8 \
-bash /<user>/code/comp-block-diffusion/scripts/train_gpt_1b_fineweb100b.sh
+bash $REPO/scripts/train_gpt_1b_fineweb100b.sh
 ```
 
 The FP8 knobs are exposed as environment variables:
@@ -72,15 +77,15 @@ The FP8 knobs are exposed as environment variables:
 - `FP8_PARAM_GATHER=1`, optional `--fp8-param-gather`.
 - `FP8_DOT_PRODUCT_ATTENTION=1`, optional `--fp8-dot-product-attention`.
 
-The supported E2D2 FP8 attention backends are `dense` and `flex`. MagiAttention
+The supported DiffAR FP8 attention backends are `dense` and `flex`. MagiAttention
 is intentionally skipped for FP8 so comparisons do not mix precision changes
 with a separate attention implementation and Python environment. The Python
 entrypoint also rejects `--fp8-format ... --e2d2-attention-backend magi`.
 
 For PyTorch FlexAttention, the adapter logs Q/K/V dtype, shape, and stride once
 per process group rank 0 by default. Set `E2D2_FLEX_LOG_LAYOUT=0` to disable the
-message. If FlexAttention receives actual `torch.float8_*` tensors, E2D2 keeps
-Q/K row-major and creates the column-major V layout recommended by PyTorch 2.12.
+message. If FlexAttention receives actual `torch.float8_*` tensors, the frontend keeps
+Q/K row-major and creates the column-major V layout that FlexAttention recommends.
 If TE returns BF16 tensors around the FP8 GEMMs, the layout adjustment is not
 applied.
 
@@ -90,21 +95,20 @@ When benchmarking FP8, compare matched runs in this order:
 2. Flex BF16 vs flex FP8.
 3. GPT BF16 vs GPT FP8.
 
-Use separate output directories for BF16 and FP8 until checkpoint save/load has
-been validated. Real speedup requires FP8-capable hardware, typically Hopper or
+Use separate output directories for BF16 and FP8 runs. Real speedup requires FP8-capable hardware, typically Hopper or
 newer.
 
 For a repeatable short matrix, use:
 
 ```bash
-bash /<user>/code/comp-block-diffusion/scripts/run_fp8_training_benchmarks.sh
+bash $REPO/scripts/run_fp8_training_benchmarks.sh
 ```
 
-This runs dense E2D2, flex E2D2, and GPT BF16/FP8 cases with isolated output
+This runs dense DiffAR, flex DiffAR, and GPT BF16/FP8 cases with isolated output
 directories under `out/fp8_training_benchmarks`. Increase `TRAIN_ITERS` and
 keep `LOG_INTERVAL=1` for more stable throughput comparisons.
 
-For JSONL smoke runs, `--data-cache-path` now stores tokenized E2D2 JSONL data
+For JSONL smoke runs, `--data-cache-path` stores tokenized DiffAR JSONL data
 as `e2d2_jsonl_tokens_*.npy` plus metadata. Reusing the same
 `DATA_CACHE_PATH` avoids repeatedly tokenizing the large sample file.
 
@@ -114,11 +118,11 @@ Dense Megatron/TE attention remains the default. To use the optional MagiAttenti
 
 ```bash
 E2D2_ATTENTION_BACKEND=magi \
-MAGI_ROOT=/<user>/code/MagiAttention \
-bash /<user>/code/comp-block-diffusion/scripts/train_megatron_e2d2_ar_fineweb.sh
+MAGI_ROOT=/path/to/MagiAttention \
+bash $REPO/scripts/train_megatron_e2d2_ar_fineweb.sh
 ```
 
-This expects MagiAttention to be installed in `/<user>/code/MagiAttention/.venv-e2d2` and added to `PYTHONPATH` by the launch script. The Magi path currently requires `--attention-dropout 0.0` and is intended for single-GPU/no-context-parallel experiments.
+This expects MagiAttention to be installed in `$MAGI_ROOT/.venv-e2d2` and added to `PYTHONPATH` by the launch script. The Magi path currently requires `--attention-dropout 0.0` and is intended for single-GPU/no-context-parallel experiments.
 
 ## Released checkpoints (safetensors)
 
@@ -133,8 +137,7 @@ changes for `torch_dist` directories. The common state (`args`, `iteration`) is 
 
 ## Clean Stream Compression
 
-The Megatron frontend supports the same clean-only compression modes as the
-nanoGPT reference:
+The Megatron frontend supports the following clean-only compression modes:
 
 ```bash
 --e2d2-clean-compression none|linear|qformer

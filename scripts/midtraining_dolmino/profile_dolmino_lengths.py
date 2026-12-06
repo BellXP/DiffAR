@@ -73,7 +73,7 @@ def _prefer_raw_tokenizer_json(tokenizer_path: str) -> bool:
 def load_deepseek_tokenizer(tokenizer_path: str):
     """Match Megatron's patched local DeepSeek tokenizer behavior."""
     if not tokenizer_path:
-        raise SystemExit("Set TOKENIZER_MODEL to the DeepSeek-V3 tokenizer snapshot directory (see README Path mapping)")
+        raise SystemExit("Set TOKENIZER_MODEL to the DeepSeek-V3 tokenizer snapshot directory (see README, Quickstart)")
     if _prefer_raw_tokenizer_json(tokenizer_path):
         path = Path(tokenizer_path)
         cfg = json.loads((path / "tokenizer_config.json").read_text(encoding="utf-8"))

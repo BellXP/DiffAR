@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="${ROOT:-}"
-: "${ROOT:?Set ROOT to the DiffAR repository checkout (see README Path mapping)}"
+: "${ROOT:?Set ROOT to the DiffAR repository checkout (see README, Quickstart)}"
 cd "${ROOT}"
 
 E2D2_ENCODER_REFRESH=token \

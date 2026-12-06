@@ -4,7 +4,7 @@
 # (>=85GiB free) not already used by a stage-1/stage-2 launch (state file).
 set -u
 ROOT="${ROOT:-}"
-: "${ROOT:?Set ROOT to the DiffAR repository checkout (see README Path mapping)}"
+: "${ROOT:?Set ROOT to the DiffAR repository checkout (see README, Quickstart)}"
 STATE=/tmp/r12_sft_gpu_state.txt
 touch "${STATE}"
 

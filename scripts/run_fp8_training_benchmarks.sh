@@ -6,7 +6,7 @@ set -euo pipefail
 # SAVE_INTERVAL when running longer throughput comparisons.
 
 PROJECT_ROOT="${PROJECT_ROOT:-}"
-: "${PROJECT_ROOT:?Set PROJECT_ROOT to the DiffAR repository checkout (see README Path mapping)}"
+: "${PROJECT_ROOT:?Set PROJECT_ROOT to the DiffAR repository checkout (see README, Quickstart)}"
 OUTPUT_ROOT=${OUTPUT_ROOT:-${PROJECT_ROOT}/out/fp8_training_benchmarks}
 E2D2_DATA_CACHE_PATH=${E2D2_DATA_CACHE_PATH:-${OUTPUT_ROOT}/e2d2_data_cache}
 TRAIN_ITERS=${TRAIN_ITERS:-5}

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -u
 ROOT="${ROOT:-}"
-: "${ROOT:?Set ROOT to the DiffAR repository checkout (see README Path mapping)}"
+: "${ROOT:?Set ROOT to the DiffAR repository checkout (see README, Quickstart)}"
 cd "${ROOT}"
 export FEWSHOT=8
 for spec in "gpt sudoku" "e2d2 sudoku" "gpt zebra" "e2d2 zebra"; do

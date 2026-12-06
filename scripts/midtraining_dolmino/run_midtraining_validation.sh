@@ -11,9 +11,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="${PROJECT_ROOT:-}"
-: "${PROJECT_ROOT:?Set PROJECT_ROOT to the DiffAR repository checkout (see README Path mapping)}"
+: "${PROJECT_ROOT:?Set PROJECT_ROOT to the DiffAR repository checkout (see README, Quickstart)}"
 DEEPSEEK_ROOT="${DEEPSEEK_ROOT:-}"
-: "${DEEPSEEK_ROOT:?Set DEEPSEEK_ROOT to the DeepSeek training repository (see README Path mapping)}"
+: "${DEEPSEEK_ROOT:?Set DEEPSEEK_ROOT to the DeepSeek training repository (see README, Quickstart)}"
 MODEL="${MODEL:-ar}"
 MODE="${MODE:-dryrun}"
 

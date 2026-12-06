@@ -4,7 +4,7 @@
 # on the SAME GPU that just freed. Liveness check 5 min after each launch.
 set -u
 ROOT="${ROOT:-}"
-: "${ROOT:?Set ROOT to the DiffAR repository checkout (see README Path mapping)}"
+: "${ROOT:?Set ROOT to the DiffAR repository checkout (see README, Quickstart)}"
 SFT_ROOT=${ROOT}/out/sft_r12
 
 wait_done() {  # $1 = run dir name (e.g. gpt_dna_design)

@@ -113,7 +113,7 @@ def _load_validation_sequences(args) -> tuple[list[list[int]], dict]:
     """Read the first --bench-num-seqs documents of the training validation split."""
     if not args.bench_data_prefix:
         raise SystemExit(
-            "Set DATA_PATH or DATA_ROOT to the indexed corpus prefix, or pass --bench-data-prefix (see README Path mapping)"
+            "Set DATA_PATH or DATA_ROOT to the indexed corpus prefix, or pass --bench-data-prefix (see README, Quickstart)"
         )
     dataset = IndexedDataset(args.bench_data_prefix)
     num_docs = len(dataset)

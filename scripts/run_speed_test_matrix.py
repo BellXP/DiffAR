@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 
-# Paths come from the environment (see README Path mapping); the required ones are
+# Paths come from the environment (see README, Quickstart); the required ones are
 # checked in main().
 def _env_path(*names: str) -> str:
     """First non-empty environment variable among `names`; "" when all are unset."""
@@ -34,11 +34,11 @@ TOKENIZER_MODEL = _env_path("TOKENIZER_MODEL")
 
 def _require_paths() -> None:
     if not MEGATRON_ROOT:
-        raise SystemExit("Set MEGATRON_ROOT (or MEGATRON_PATH) to the Megatron-LM checkout (see README Path mapping)")
+        raise SystemExit("Set MEGATRON_ROOT (or MEGATRON_PATH) to the Megatron-LM checkout (see README, Quickstart)")
     if not DEEPSEEK_PYTHON or DEEPSEEK_PYTHON == "/bin/python":
-        raise SystemExit("Set PYTHON, VENV_ROOT or VENV_PATH to the Python interpreter (see README Path mapping)")
+        raise SystemExit("Set PYTHON, VENV_ROOT or VENV_PATH to the Python interpreter (see README, Quickstart)")
     if not TOKENIZER_MODEL:
-        raise SystemExit("Set TOKENIZER_MODEL to the LLaMA tokenizer snapshot directory (see README Path mapping)")
+        raise SystemExit("Set TOKENIZER_MODEL to the LLaMA tokenizer snapshot directory (see README, Quickstart)")
 
 
 DEFAULT_E2D2_FOLDERS = [
@@ -231,7 +231,7 @@ def _build_e2d2_command(
     speed_dir = folder / "speed_test"
     output_path = speed_dir / f"generation_speed_len{length}_kv.json"
     if cfg["attention_backend"] == "magi" and not MAGI_ROOT and not os.environ.get("MAGI_PYTHON"):
-        raise SystemExit("Set MAGI_ROOT to the MagiAttention checkout (see README Path mapping)")
+        raise SystemExit("Set MAGI_ROOT to the MagiAttention checkout (see README, Quickstart)")
     python = MAGI_PYTHON if cfg["attention_backend"] == "magi" else DEEPSEEK_PYTHON
 
     command = (
@@ -324,7 +324,7 @@ def _child_env(use_magi: bool) -> dict[str, str]:
     paths = [str(PROJECT_ROOT), MEGATRON_ROOT]
     if use_magi:
         if not MAGI_ROOT:
-            raise SystemExit("Set MAGI_ROOT to the MagiAttention checkout (see README Path mapping)")
+            raise SystemExit("Set MAGI_ROOT to the MagiAttention checkout (see README, Quickstart)")
         paths.append(MAGI_ROOT)
     if env.get("PYTHONPATH"):
         paths.append(env["PYTHONPATH"])

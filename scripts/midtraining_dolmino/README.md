@@ -5,10 +5,10 @@ Utilities for DeepSeek-V2-Lite midtraining on
 
 Supported model paths:
 
-- **Baseline AR** (`MODEL=ar`): Megatron GPT pretrain, checkpoint from
-  `deepseek-v3-local/outputs/dolma3-muon-1200b-lr7e-4/checkpoints`
-- **E2D2 APCCS** (`MODEL=e2d2`): E2D2 midtraining, checkpoint from
-  `comp-block-diffusion/out/e2d2_16b_dolma3_muon_1200b/checkpoints`
+- **Baseline AR** (`MODEL=ar`): initialized from `PRETRAIN_CHECKPOINT_DIR`, e.g. the released
+  `16B-ar-pretrain` checkpoint on Hugging Face
+- **DiffAR** (`MODEL=e2d2`): initialized from `PRETRAIN_CHECKPOINT_DIR`, e.g. the released
+  `16B-diffar-pretrain` checkpoint on Hugging Face
 
 ## Set before running
 
@@ -16,8 +16,8 @@ All scripts read their paths from the environment and fail fast (`Set VAR …`) 
 `PROJECT_ROOT`, `MEGATRON_PATH` (or `MEGATRON_ROOT`), `VENV_PATH` (or `VENV_ROOT`), `DEEPSEEK_HF_CACHE`
 (or `HF_HOME`) for the DeepSeek-V3 tokenizer, `DEEPSEEK_ROOT` and `DATA_CACHE_PATH` (validation
 entry point and 16B launchers), and for `prepare_dolmino_megatron_data.sh` `DATA_ROOT`, `RAW_ZST_DIR`,
-`RAW_JSONL_DIR`. The training launchers default `DATA_ROOT` to the shared-cluster location. See the
-Path mapping table in the top-level `README.md`.
+`RAW_JSONL_DIR`. The environment variables are listed in the Quickstart section of the top-level
+`README.md`.
 
 ## Workflow
 

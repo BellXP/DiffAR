@@ -52,7 +52,7 @@ def _child_env(use_magi: bool) -> dict[str, str]:
     paths = [str(PROJECT_ROOT), MEGATRON_ROOT]
     if use_magi:
         if not MAGI_ROOT:
-            raise SystemExit("Set MAGI_ROOT to the MagiAttention checkout (see README Path mapping)")
+            raise SystemExit("Set MAGI_ROOT to the MagiAttention checkout (see README, Quickstart)")
         paths.append(MAGI_ROOT)
     if env.get("PYTHONPATH"):
         paths.append(env["PYTHONPATH"])

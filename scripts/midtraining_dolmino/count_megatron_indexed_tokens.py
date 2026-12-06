@@ -14,7 +14,7 @@ import numpy as np
 
 def add_megatron_to_path(megatron_path: str) -> None:
     if not megatron_path:
-        raise SystemExit("Set MEGATRON_PATH (or MEGATRON_ROOT) to the Megatron-LM checkout (see README Path mapping)")
+        raise SystemExit("Set MEGATRON_PATH (or MEGATRON_ROOT) to the Megatron-LM checkout (see README, Quickstart)")
     path = os.path.abspath(megatron_path)
     if path not in sys.path:
         sys.path.insert(0, path)

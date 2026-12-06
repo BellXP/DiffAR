@@ -16,11 +16,11 @@ BASE_PORT="${3:-5016}"
 GPU_LIST="${4:-0,1,2,3,4,5,6,7}"
 
 PROJECT_ROOT="${PROJECT_ROOT:-}"
-: "${PROJECT_ROOT:?Set PROJECT_ROOT to the DiffAR repository checkout (see README Path mapping)}"
+: "${PROJECT_ROOT:?Set PROJECT_ROOT to the DiffAR repository checkout (see README, Quickstart)}"
 VENV_PATH="${VENV_PATH:-${VENV_ROOT:-}}"
-: "${VENV_PATH:?Set VENV_PATH to the Python virtual environment (see README Path mapping)}"
+: "${VENV_PATH:?Set VENV_PATH to the Python virtual environment (see README, Quickstart)}"
 MEGATRON_ROOT="${MEGATRON_ROOT:-${MEGATRON_PATH:-${PROJECT_ROOT}/third_party/Megatron-LM}}"
-: "${MEGATRON_ROOT:?Set MEGATRON_ROOT to the Megatron-LM checkout (see README Path mapping)}"
+: "${MEGATRON_ROOT:?Set MEGATRON_ROOT to the Megatron-LM checkout (see README, Quickstart)}"
 EMERGING_OPTIMIZERS_ROOT="${EMERGING_OPTIMIZERS_ROOT:-${PROJECT_ROOT}/third_party/Emerging-Optimizers}"
 LOG_DIR="${EVAL_LOG_DIR:-${SCRIPT_DIR}/logs}"
 MASTER_PORT_BASE="${MASTER_PORT_BASE:-30600}"
@@ -107,7 +107,7 @@ while IFS= read -r item; do
 done < <(python3 "${SCRIPT_DIR}/lib/e2d2_checkpoint_env.py" --checkpoint-path "${CHECKPOINT_PATH}" --iteration "${CHECKPOINT_ITER}" --format env)
 
 DEEPSEEK_HF_CACHE="${DEEPSEEK_HF_CACHE:-${HF_HUB_CACHE:-${HF_HOME:+${HF_HOME}/hub}}}"
-: "${DEEPSEEK_HF_CACHE:?Set DEEPSEEK_HF_CACHE (or HF_HOME) to the Hugging Face hub cache holding the DeepSeek-V3 tokenizer (see README Path mapping)}"
+: "${DEEPSEEK_HF_CACHE:?Set DEEPSEEK_HF_CACHE (or HF_HOME) to the Hugging Face hub cache holding the DeepSeek-V3 tokenizer (see README, Quickstart)}"
 LOCAL_DEEPSEEK_TOKENIZER_SNAPSHOT="${LOCAL_DEEPSEEK_TOKENIZER_SNAPSHOT:-${DEEPSEEK_HF_CACHE}/models--deepseek-ai--DeepSeek-V3/snapshots/e815299b0bcbac849fa540c768ef21845365c9eb}"
 if [[ -z "${TOKENIZER_MODEL:-}" ]]; then
     if [[ -d "${LOCAL_DEEPSEEK_TOKENIZER_SNAPSHOT}" ]]; then

@@ -4,11 +4,11 @@ set -euo pipefail
 export CUDA_DEVICE_MAX_CONNECTIONS=${CUDA_DEVICE_MAX_CONNECTIONS:-1}
 
 PROJECT_ROOT="${PROJECT_ROOT:-}"
-: "${PROJECT_ROOT:?Set PROJECT_ROOT to the DiffAR repository checkout (see README Path mapping)}"
+: "${PROJECT_ROOT:?Set PROJECT_ROOT to the DiffAR repository checkout (see README, Quickstart)}"
 MEGATRON_ROOT="${MEGATRON_ROOT:-${PROJECT_ROOT}/third_party/Megatron-LM}"
-: "${MEGATRON_ROOT:?Set MEGATRON_ROOT to the Megatron-LM checkout (see README Path mapping)}"
+: "${MEGATRON_ROOT:?Set MEGATRON_ROOT to the Megatron-LM checkout (see README, Quickstart)}"
 DATA_ROOT="${DATA_ROOT:-}"
-: "${DATA_ROOT:?Set DATA_ROOT to the tokenized-data directory (see README Path mapping)}"
+: "${DATA_ROOT:?Set DATA_ROOT to the tokenized-data directory (see README, Quickstart)}"
 TRAIN_DTYPE=${TRAIN_DTYPE:-bf16}
 case "${TRAIN_DTYPE}" in
   bf16|BF16) TRAIN_DTYPE=bf16 ;;
@@ -32,12 +32,12 @@ E2D2_CLEAN_COMPRESSION_RATE=${E2D2_CLEAN_COMPRESSION_RATE:-1}
 E2D2_CLEAN_QFORMER_NUM_LAYERS=${E2D2_CLEAN_QFORMER_NUM_LAYERS:-1}
 MAGI_ROOT="${MAGI_ROOT:-}"
 if [[ "${E2D2_ATTENTION_BACKEND}" == "magi" ]]; then
-  : "${MAGI_ROOT:?Set MAGI_ROOT to the MagiAttention checkout (see README Path mapping)}"
+  : "${MAGI_ROOT:?Set MAGI_ROOT to the MagiAttention checkout (see README, Quickstart)}"
   VENV_ROOT="${VENV_ROOT:-${VENV_PATH:-${MAGI_ROOT}/.venv-e2d2}}"
 else
   VENV_ROOT="${VENV_ROOT:-${VENV_PATH:-}}"
 fi
-: "${VENV_ROOT:?Set VENV_ROOT to the Python virtual environment (see README Path mapping)}"
+: "${VENV_ROOT:?Set VENV_ROOT to the Python virtual environment (see README, Quickstart)}"
 PYTHON="${PYTHON:-${VENV_ROOT}/bin/python}"
 TORCHRUN=${TORCHRUN:-${VENV_ROOT}/bin/torchrun}
 if [[ -x "${TORCHRUN}" ]]; then
