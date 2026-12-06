@@ -169,6 +169,16 @@ def _add_eval_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         default="tok",
     )
     diffar.add_argument(
+        "--diffar-mdlm-no-decoder",
+        action="store_true",
+        default=False,
+        help=(
+            "MDLM mode: skip the AR decoder; LM logits come from the "
+            "bidirectional encoder states over the noisy stream. Requires "
+            "--decoder-num-layers 0."
+        ),
+    )
+    diffar.add_argument(
         "--diffar-clean-compression",
         choices=["none", "linear", "qformer"],
         default="none",

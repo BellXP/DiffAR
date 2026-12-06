@@ -85,9 +85,13 @@ All launchers read their paths from environment variables and stop with a `Set V
 one is missing. Commands below use `REPO` for this checkout (`PROJECT_ROOT`/`ROOT` in the scripts),
 `MEGATRON_ROOT` (or `MEGATRON_PATH`; defaults to `$REPO/third_party/Megatron-LM`), `DATA` for the
 tokenized corpora (`DATA_BIN`, the FineWeb-Edu 100B `.bin` prefix, at 1B; `DATA_ROOT`, `RAW_ZST_DIR`,
-`RAW_JSONL_DIR`, `DATA_CACHE_PATH` in the 16B pipeline), `CKPT` for the directory passed to `--load`,
-and `TOKENIZER_MODEL`, `HF_HOME`, `VENV_ROOT`/`PYTHON` for the tokenizer snapshot, Hugging Face cache
-and Python environment (`torchrun`).
+`RAW_JSONL_DIR`, `DATA_CACHE_PATH` in the 16B pipeline), `CHECKPOINT_PATH` for the directory passed to
+`--load`, and `TOKENIZER_MODEL`, `HF_HOME`, `VENV_ROOT`/`PYTHON` for the tokenizer snapshot, Hugging Face
+cache and Python environment (`torchrun`). The inline commands below use the shell variable `CKPT`
+for the checkpoint directory.
+
+`examples/quickstart_1b.sh` runs the three steps below (sampling in both refresh modes, HellaSwag on
+20 examples) with one command; see `examples/README.md`.
 
 ### 1B inference
 
@@ -198,15 +202,18 @@ tied embeddings and padded vocabulary 32064, so DiffAR (9+10 layers), GPT (19 la
 Likelihood benchmarks (lm-eval, in process):
 
 ```bash
-# DiffAR; six tasks + MMLU, 0-shot unless overridden
-TASKS=hellaswag,piqa,winogrande,arc_easy,openbookqa,arc_challenge,mmlu NUM_FEWSHOT=0 \
+# DiffAR; six tasks + MMLU, 0-shot unless overridden. One GPU: DP_SIZE=1 (the default is 8 GPUs).
+# Set PROJECT_ROOT, VENV_ROOT, HF_HOME, CHECKPOINT_PATH and (if not in the hub cache) TOKENIZER_MODEL first.
+TASKS=hellaswag,piqa,winogrande,arc_easy,openbookqa,arc_challenge,mmlu NUM_FEWSHOT=0 DP_SIZE=1 \
   DIFFAR_ENCODER_LAYERS=9 DIFFAR_DECODER_LAYERS=10 DIFFAR_BLOCK_SIZE=128 \
   DIFFAR_DECODER_CONDITIONING=prefix+cs+ar DIFFAR_ATTENTION_BACKEND=flex \
   bash $REPO/scripts/eval/eval_diffar_1b_fineweb100b_lm_eval.sh
-# AR baseline
+# AR baseline (single GPU by default)
 TASKS=hellaswag,piqa,winogrande,arc_easy,openbookqa,arc_challenge,mmlu NUM_FEWSHOT=0 \
   bash $REPO/scripts/eval/eval_gpt_1b_fineweb100b_lm_eval.sh
 ```
+
+`LM_EVAL_LIMIT=20 TASKS=hellaswag` restricts a run to a quick check.
 
 Both wrap `megatron_diffar/lm_eval_adapter.py` (entry `torchrun -m megatron_diffar.lm_eval_adapter`;
 `LM_EVAL_REQUEST_TYPE`, `LM_EVAL_BATCH_SIZE`, `LM_EVAL_LIMIT`, `LM_EVAL_CACHE_REQUESTS`,
