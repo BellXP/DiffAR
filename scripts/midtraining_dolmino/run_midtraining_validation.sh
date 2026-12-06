@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Managed validation entrypoint for Dolmino midtraining.
 # MODEL=ar   -> baseline Megatron GPT AR (default for current workflow)
-# MODEL=e2d2 -> E2D2 APCCS midtraining
+# MODEL=diffar -> DiffAR (Prefix+CS+AR) midtraining
 #
 # MODE=dryrun prints the launch command.
 # MODE=smoke runs a short checkpoint-load/data smoke test.
@@ -24,14 +24,14 @@ case "${MODEL}" in
     DEFAULT_SMOKE_OUTPUT="${DEEPSEEK_ROOT}/outputs/dolma3-muon-dolmino-100b-midtrain_smoke"
     DEFAULT_PILOT_OUTPUT="${DEEPSEEK_ROOT}/outputs/dolma3-muon-dolmino-100b-midtrain_pilot"
     ;;
-  e2d2)
-    LAUNCHER="${LAUNCHER:-${SCRIPT_DIR}/train_e2d2_muon_deepseek_v2_lite_alltoall_dolmino_midtrain_multinode.sh}"
-    DEFAULT_PRETRAIN_CKPT="${PROJECT_ROOT}/out/e2d2_16b_dolma3_muon_1200b/checkpoints"
-    DEFAULT_SMOKE_OUTPUT="${PROJECT_ROOT}/out/e2d2_16b_dolmino_midtrain_smoke"
-    DEFAULT_PILOT_OUTPUT="${PROJECT_ROOT}/out/e2d2_16b_dolmino_midtrain_pilot"
+  diffar)
+    LAUNCHER="${LAUNCHER:-${SCRIPT_DIR}/train_diffar_muon_deepseek_v2_lite_alltoall_dolmino_midtrain_multinode.sh}"
+    DEFAULT_PRETRAIN_CKPT="${PROJECT_ROOT}/out/diffar_16b_dolma3_muon_1200b/checkpoints"
+    DEFAULT_SMOKE_OUTPUT="${PROJECT_ROOT}/out/diffar_16b_dolmino_midtrain_smoke"
+    DEFAULT_PILOT_OUTPUT="${PROJECT_ROOT}/out/diffar_16b_dolmino_midtrain_pilot"
     ;;
   *)
-    echo "Invalid MODEL=${MODEL}; expected ar or e2d2." >&2
+    echo "Invalid MODEL=${MODEL}; expected ar or diffar." >&2
     exit 1
     ;;
 esac

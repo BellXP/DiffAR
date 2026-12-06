@@ -7,7 +7,7 @@ Supported model paths:
 
 - **Baseline AR** (`MODEL=ar`): initialized from `PRETRAIN_CHECKPOINT_DIR`, e.g. the released
   `16B-ar-pretrain` checkpoint on Hugging Face
-- **DiffAR** (`MODEL=e2d2`): initialized from `PRETRAIN_CHECKPOINT_DIR`, e.g. the released
+- **DiffAR** (`MODEL=diffar`): initialized from `PRETRAIN_CHECKPOINT_DIR`, e.g. the released
   `16B-diffar-pretrain` checkpoint on Hugging Face
 
 ## Set before running
@@ -54,7 +54,7 @@ MODEL=ar MODE=smoke bash scripts/midtraining_dolmino/run_midtraining_validation.
 MODEL=ar MODE=pilot bash scripts/midtraining_dolmino/run_midtraining_validation.sh
 ```
 
-For E2D2 APCCS midtraining, set `MODEL=e2d2`.
+For DiffAR (Prefix+CS+AR) midtraining, set `MODEL=diffar`.
 
 ## Files
 
@@ -68,8 +68,8 @@ For E2D2 APCCS midtraining, set `MODEL=e2d2`.
   Megatron indexed prefixes.
 - `train_ar_muon_deepseek_v2_lite_alltoall_dolmino_midtrain_multinode.sh`:
   baseline AR Dolmino midtraining launcher (Megatron `pretrain_gpt.py`).
-- `train_e2d2_muon_deepseek_v2_lite_alltoall_dolmino_midtrain_multinode.sh`:
-  E2D2 APCCS Dolmino midtraining launcher with explicit pretrain-init and resume
+- `train_diffar_muon_deepseek_v2_lite_alltoall_dolmino_midtrain_multinode.sh`:
+  DiffAR (Prefix+CS+AR) Dolmino midtraining launcher with explicit pretrain-init and resume
   modes.
 - `run_midtraining_validation.sh`: managed dry-run, smoke, and pilot launcher
-  (`MODEL=ar` or `MODEL=e2d2`).
+  (`MODEL=ar` or `MODEL=diffar`).

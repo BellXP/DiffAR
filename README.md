@@ -14,25 +14,26 @@ likelihood tasks and GSM8K; midtraining increases the lead and brings MMLU to pa
 - Code: <https://github.com/BellXP/DiffAR>
 - Checkpoints: <https://huggingface.co/BellXP/DiffAR>
 
-Code identifiers use the project's earlier name `e2d2`; `DiffAR` and `e2d2` refer to the same model
-(see [Naming](#naming)).
-
 ## Repository layout
 
 | Path | Content |
 |---|---|
-| `megatron_e2d2/` | DiffAR model, masks, data pipeline, safetensors checkpoint backend, the Megatron `pretrain()` entry (`pretrain_e2d2_ar.py`) and unit tests; its `README.md` documents FP8 training, the MagiAttention backend and clean-stream compression |
-| `scripts/` | Launchers: pretraining (`train_*`), supervised fine-tuning (`run_sft_*`, `prep_probe_sft_data.sh`), sampling (`sample_*`), lm-eval (`eval_*_hellaswag.sh`, `lm_eval_megatron.py`), science and puzzle probes (`run_probe_1b_*`, `eval_probe_megatron.py`, `probe_*.py`, `gen_*.py`), speed benchmarks and plots; `scripts/midtraining_dolmino/` is the 16B midtraining pipeline |
-| `tools/evaluation_e2d2/` | Unified evaluation entry (`run_eval.sh`): in-process lm-eval tasks plus generation-server tasks (GSM8K, MBPP, TriviaQA, generative MMLU) and result summaries |
+| `megatron_diffar/` | DiffAR model, masks, data pipeline, safetensors checkpoint backend, the Megatron `pretrain()` entry (`pretrain_diffar.py`), the samplers and lm-eval adapter (`generate.py`, `generate_gpt.py`, `lm_eval_adapter.py`, run as `python -m megatron_diffar.<module>`) and unit tests; its `README.md` documents FP8 training, the MagiAttention backend and clean-stream compression |
+| `scripts/` | Launchers and benchmarks, grouped by purpose (table below) |
+| `tools/evaluation_diffar/` | Unified evaluation entry (`run_eval.sh`): in-process lm-eval tasks plus generation-server tasks (GSM8K, MBPP, TriviaQA, generative MMLU) and result summaries |
 | `tools/export_safetensors.py` | CPU export of a `torch_dist` checkpoint to the released safetensors layout |
 | `third_party/` | Vendored Megatron-LM and Muon optimizer package (`third_party/README.md` lists the commits, local changes and licenses) |
 
-## Related code
+Every launcher reads its paths from environment variables (`PROJECT_ROOT`, data, checkpoint, tokenizer
+and Python environment; see Quickstart) and is invoked as `bash scripts/<group>/<name>.sh`.
 
-The toy-scale `e2d2` project at <https://github.com/kuleshov-group/e2d2> is a separate small-scale
-study of the same encoder–decoder idea; this repository does not import it. The optional mask-parity
-test `megatron_e2d2/test_compression_masks.py` can use a nanoGPT reference implementation at
-`$REPO/nanoGPT`.
+| `scripts/` | Content |
+|---|---|
+| `pretrain/` | `train_diffar_1b_fineweb100b.sh`, `train_gpt_1b_fineweb100b.sh`, `train_mdlm_1b.sh` (1B recipes; 64 GPUs), `train_diffar_example_openwebtext.sh` (single-GPU toy example), `train_diffar_muon_deepseek_v2_lite_alltoall_dolma3_multinode.sh` (16B, multi-node) |
+| `sample/` | `sample_diffar_1b_fineweb100b.sh`, `sample_gpt_1b_fineweb100b.sh` (single-GPU launchers of `megatron_diffar.generate` / `generate_gpt`), `test_mdlm_sampler.py` (MDLM sampler smoke test; needs an MDLM checkpoint) |
+| `eval/` | `eval_diffar_1b_fineweb100b_lm_eval.sh`, `eval_gpt_1b_fineweb100b_lm_eval.sh` (six likelihood tasks + MMLU, in process), `eval_diffar_muon_deepseek_v2_lite_alltoall_dolma3.sh` (16B in-process lm-eval), `eval_16b.sh`, `eval_16b_gen.sh`, `eval_diffar_server_pipeline.sh` (generation-server pipeline) |
+| `bench/` | `benchmark_diffar_generation_speed.py`, `benchmark_gpt_generation_speed.py`, `benchmark_diffar_generation_speed_cached.py` (block-refresh KV-cached sampler, `--validate-cached`), `benchmark_diffar_stride.py` (stride-k refresh), `run_speed_test_matrix.py`, `run_speed_test_block_refresh.py`, `benchmark_diffar_attention_backends.py`, `benchmark_magi_diffar_attention.py`, `benchmark_qformer_local_attention.py`, `compare_diffar_backend_hidden_states.py`, `compare_diffar_single_attention_layer.py`, `benchmark_corpus_nll_ctf1.py`, `run_fp8_training_benchmarks.sh`, `plot_*.py` |
+| `midtraining_dolmino/` | 16B midtraining pipeline: data preparation, AR and DiffAR midtraining launchers, validation entry (see its `README.md`) |
 
 ## Installation
 
@@ -51,16 +52,16 @@ Environment used for all reported runs:
 | Transformer Engine | 2.12.0 |
 | flash-attn | 2.8.3 |
 | lm-eval | 0.4.11 |
-| MagiAttention | optional; only for `--e2d2-attention-backend magi` (lazy import) |
+| MagiAttention | optional; only for `--diffar-attention-backend magi` (lazy import) |
 | Muon optimizer package | optional; only for the 16B Muon recipes; vendored in `third_party/Emerging-Optimizers/` |
 
 ```bash
 export PYTHONPATH=$REPO/third_party/Megatron-LM:$REPO:$PYTHONPATH
 # sanity check (CPU is enough)
-python -c "import megatron_e2d2, megatron_e2d2.model; print(megatron_e2d2.__file__)"
+python -c "import megatron_diffar, megatron_diffar.model; print(megatron_diffar.__file__)"
 ```
 
-Three attention backends are available through `--e2d2-attention-backend`: `dense` (Megatron/TE
+Three attention backends are available through `--diffar-attention-backend`: `dense` (Megatron/TE
 dot-product attention with block masks), `flex` (PyTorch FlexAttention; used by the main 1B
 configuration), and `magi` (MagiAttention ranges; optional dependency).
 
@@ -72,11 +73,10 @@ The launchers take the corpora as path arguments.
 |---|---|---|
 | FineWeb-Edu, 100B tokens (`fineweb_edu_100b_llama`) | LLaMA-tokenized Megatron indexed dataset (`.bin`/`.idx`) | 1B pretraining (DiffAR, GPT baseline, MDLM baseline); block-aligned evaluation |
 | dolma3 and a dolma3-dolmino mixture | Megatron indexed datasets | 16B pretraining and midtraining (`scripts/midtraining_dolmino/`) |
-| Task fine-tuning data (synthetic reasoning corpora: sudoku, zebra puzzles, chemical-equation balancing, DNA design) | JSONL, generated by the `scripts/` generators (`gen_puzzles_bulk.py`, `gen_zebra_puzzles.py`, `probe_chem_balance.py`, `probe_dna_design.py`) and packed with `prep_probe_sft_data.sh` | 1B task SFT and in-context probes |
 
 Tokenizer: the 1B models use the LLaMA-1 tokenizer (`huggyllama/llama-7b`, snapshot
 `4782ad278652c7c71b72204d462d6d01eaaf7549`) with one extra vocabulary slot for the mask token
-(`--e2d2-mask-token-id 32000`, `--vocab-size 32001`, `--padded-vocab-size 32064`). The 16B recipes
+(`--diffar-mask-token-id 32000`, `--vocab-size 32001`, `--padded-vocab-size 32064`). The 16B recipes
 use a DeepSeek-V2-Lite architecture with the DeepSeek-V3 tokenizer; see the 16B launchers.
 
 ## Quickstart
@@ -91,30 +91,30 @@ and Python environment (`torchrun`).
 
 ### 1B inference
 
-The sampler is `scripts/sample_e2d2_megatron.py`. The main 1B configuration is
+The sampler is `megatron_diffar/generate.py` (entry `torchrun -m megatron_diffar.generate`). The main 1B configuration is
 9 encoder layers + 10 decoder layers, block size 128, decoder conditioning
-`ar_prefix_with_causal_clean_stream`, FlexAttention backend, checkpoints in `torch_dist` format:
+`prefix+cs+ar`, FlexAttention backend, checkpoints in `torch_dist` format:
 
 ```bash
 export PYTHONPATH=$REPO/third_party/Megatron-LM:$REPO
 TOKENIZER=/path/to/huggyllama-llama-7b-snapshot
 CKPT=/path/to/1B-diffar        # Hugging Face BellXP/DiffAR, directory 1B-diffar
 python -m torch.distributed.run --nproc_per_node 1 --nnodes 1 --node_rank 0 \
-  --master_addr 127.0.0.1 --master_port 6127 $REPO/scripts/sample_e2d2_megatron.py \
+  --master_addr 127.0.0.1 --master_port 6127 -m megatron_diffar.generate \
   --encoder-num-layers 9 --decoder-num-layers 10 --hidden-size 2048 --ffn-hidden-size 5504 \
   --num-attention-heads 16 --kv-channels 128 --seq-length 2048 --max-position-embeddings 2048 \
   --position-embedding-type rope --rotary-base 10000 --swiglu --normalization RMSNorm --norm-epsilon 1e-6 \
   --disable-bias-linear --transformer-impl transformer_engine --attention-backend auto \
   --attention-dropout 0.0 --hidden-dropout 0.0 \
-  --e2d2-diff-block-size 128 --e2d2-mask-token-id 32000 --e2d2-attention-backend flex \
-  --e2d2-decoder-conditioning ar_prefix_with_causal_clean_stream \
-  --e2d2-clean-compression none --e2d2-clean-compression-rate 1 --e2d2-clean-qformer-num-layers 1 \
+  --diffar-block-size 128 --diffar-mask-token-id 32000 --diffar-attention-backend flex \
+  --diffar-decoder-conditioning prefix+cs+ar \
+  --diffar-clean-compression none --diffar-clean-compression-rate 1 --diffar-clean-qformer-num-layers 1 \
   --vocab-size 32001 --padded-vocab-size 32064 --make-vocab-size-divisible-by 64 \
   --tensor-model-parallel-size 1 --pipeline-model-parallel-size 1 --context-parallel-size 1 \
   --micro-batch-size 1 --global-batch-size 1 --bf16 --finetune --skip-train --no-load-optim --no-load-rng \
   --load "$CKPT" --ckpt-format torch_dist --auto-detect-ckpt-format --ckpt-step 47684 \
   --tokenizer-type HuggingFaceTokenizer --tokenizer-model "$TOKENIZER" --trust-remote-code \
-  --e2d2-encoder-refresh block --e2d2-confidence-refinement-steps 16 --e2d2-corrector-steps 0 \
+  --diffar-refresh-mode block \
   --sample-prompt "Who are you?" --sample-num-samples 2 --sample-max-new-tokens 128 \
   --sample-temperature 1.0 --sample-top-k 10 --sample-top-p 1.0 \
   --distributed-backend nccl
@@ -122,20 +122,20 @@ python -m torch.distributed.run --nproc_per_node 1 --nnodes 1 --node_rank 0 \
 
 `--finetune` is needed because the released 1B DiffAR checkpoint stores `num_layers = 9` (the
 encoder count) in its arguments while the model is built with 9 + 10 layers; it skips only that
-argument comparison and the weights still load strictly. The wrapper launchers
-(`scripts/eval_e2d2_1b_fineweb100b_hellaswag.sh`, `scripts/sample_e2d2_1b_fineweb100b.sh`,
-`scripts/run_probe_1b_e2d2.sh`, `scripts/run_probe_1b_e2d2_variant.sh`) add it through
-`E2D2_LEGACY_NUM_LAYERS=1`; the GPT-1B baseline does not need it. Pipeline, context and data
-parallelism must all be 1 (launch only `TP_SIZE` ranks).
+argument comparison and the weights still load strictly. Both 1B sidecars list it in the
+`load_flags` field of `diffar_metadata.json` (the GPT-1B one does not depend on it), and the wrapper launchers
+(`scripts/sample/sample_diffar_1b_fineweb100b.sh`, `scripts/eval/eval_diffar_1b_fineweb100b_lm_eval.sh`)
+pick those flags up automatically when `common.pt` is absent; the GPT-1B baseline needs no extra
+flag. Pipeline, context and data parallelism must all be 1 (launch only `TP_SIZE` ranks).
 
 Sampler options (grouped as in the argparse):
 
 | Group | Flags |
 |---|---|
-| Model | `--e2d2-diff-block-size`, `--e2d2-mask-token-id`, `--e2d2-attention-backend {dense,magi,flex}`, `--e2d2-decoder-conditioning {teacher_forcing, teacher_forcing_full_cross, self_condition, ar_prefix, ar_full_causal_prefix, ar_prefix_with_clean_latent, ar_prefix_with_full_latents, ar_prefix_with_clean_stream, ar_prefix_with_causal_clean_stream}`, `--e2d2-mdlm-no-decoder` (MDLM mode, needs `--decoder-num-layers 0`), `--e2d2-clean-compression {none,linear,qformer}`, `--e2d2-clean-compression-rate`, `--e2d2-clean-qformer-num-layers`, `--e2d2-clean-qformer-use-kv-cache`, `--e2d2-corrector-steps`, `--e2d2-corrector-attention {causal,bidirectional}`, `--e2d2-corrector-prefix-source {y_pred,clean_label}`, `--e2d2-corrector-update-mode {parallel,autoregressive}`, `--e2d2-self-correction-loss-weight` / `--e2d2-self-correction-weight-mode` (training-compatibility no-ops) |
-| Decoding | `--e2d2-encoder-refresh {block,token,confidence}` (default `block`), `--e2d2-confidence-refinement-steps` (default 16), `--e2d2-parallel-decode` (only with `confidence` refresh; no KV-cache path) |
+| Model | `--diffar-block-size`, `--diffar-mask-token-id`, `--diffar-attention-backend {dense,magi,flex}`, `--diffar-decoder-conditioning {tok, tok+cl, prefix, prefix+cl, prefix+cs, prefix+cs+ar}` (`self_condition` only for the MDLM baseline, with `--diffar-mdlm-no-decoder` and `--decoder-num-layers 0`; `--diffar-mdlm-steps` sets its denoising passes), `--diffar-clean-compression {none,linear,qformer}`, `--diffar-clean-compression-rate`, `--diffar-clean-qformer-num-layers`, `--diffar-clean-qformer-use-kv-cache` |
+| Decoding | `--diffar-refresh-mode {block,token}` (default `block`) |
 | Sampling | `--sample-prompt`, `--sample-prompt-file`, `--sample-num-samples`, `--sample-max-new-tokens`, `--sample-temperature`, `--sample-top-k`, `--sample-top-p`, `--sample-output-path`, `--sample-valid-vocab-size`, `--sample-print-full-text`, `--sample-print-token-ids`, `--sample-block-boundary-annotation`, `--sample-keep-leading-bos` |
-| Speed | `--sample-use-kv-cache` (block-local decoder KV cache; `teacher_forcing`, `ar_prefix`, `ar_prefix_with_clean_latent` with block refresh), `--sample-use-encoder-kv-cache` |
+| Speed | `--sample-use-kv-cache` (block-local decoder KV cache; `tok`, `prefix`, `prefix+cl` with block refresh), `--sample-use-encoder-kv-cache` |
 
 The model flags must match the checkpoint: copy the flag set from the launcher that trained the run.
 
@@ -143,8 +143,8 @@ The model flags must match the checkpoint: copy the flag set from the launcher t
 
 | Path | Behaviour |
 |---|---|
-| GPT baseline, `--sample-use-kv-cache` in `sample_gpt_megatron.py` | Megatron-Core static inference context: prefill once, one token per step, `prompt + max_new_tokens <= seq_length` |
-| DiffAR, `--sample-use-kv-cache` | Block-local decoder cache: the encoder runs once per block, encoder-context K/V are projected once per decoder layer, per-position decoder K/V are appended, and attention runs over `[encoder K/V \| cached decoder K/V]` with the same RoPE placement as the uncached path. Requires `teacher_forcing` / `ar_prefix` / `ar_prefix_with_clean_latent` conditioning with `block` refresh; `token`/`confidence` refresh are rejected on the cached path |
+| GPT baseline, `--sample-use-kv-cache` in `megatron_diffar/generate_gpt.py` | Megatron-Core static inference context: prefill once, one token per step, `prompt + max_new_tokens <= seq_length` |
+| DiffAR, `--sample-use-kv-cache` | Block-local decoder cache: the encoder runs once per block, encoder-context K/V are projected once per decoder layer, per-position decoder K/V are appended, and attention runs over `[encoder K/V \| cached decoder K/V]` with the same RoPE placement as the uncached path. Requires `tok` / `prefix` / `prefix+cl` conditioning with `block` refresh; `token` refresh is rejected on the cached path. The block-refresh KV-cached sampler of the main configuration (`prefix+cs+ar`) is `generate_block_refresh_cached` in `megatron_diffar/generate.py` (`scripts/bench/benchmark_diffar_generation_speed_cached.py`) |
 | DiffAR, `--sample-use-encoder-kv-cache` | Additionally caches clean-stream encoder K/V per block (a finished clean block never attends noisy tokens) |
 
 Speed comparisons use the same prompt, tokenizer, batch, precision and sampling for both models and
@@ -153,50 +153,40 @@ never mix cached and uncached runs (`benchmark_*_generation_speed*.py` default t
 
 Wrapper scripts:
 
-- `scripts/sample_e2d2_1b_fineweb100b.sh`: single-/multi-node launcher (`TP_SIZE`, `NNODES`,
-  `MASTER_ADDR`). Set `E2D2_LEGACY_NUM_LAYERS=1` and, for the main configuration,
-  `E2_LAYERS=9 D2_LAYERS=10 E2D2_DIFF_BLOCK_SIZE=128
-  E2D2_DECODER_CONDITIONING=ar_prefix_with_causal_clean_stream E2D2_ATTENTION_BACKEND=flex`.
-  Decoding knobs: `E2D2_ENCODER_REFRESH`, `E2D2_CONFIDENCE_REFINEMENT_STEPS`, `PROMPT`,
-  `NUM_SAMPLES`, `MAX_NEW_TOKENS`, `TEMPERATURE`, `TOP_K`, `TOP_P`, `SEED`.
-- `scripts/sample_gpt_1b_fineweb100b.sh`, `scripts/sample_gpt_megatron.py`: the AR baseline sampler.
+- `scripts/sample/sample_diffar_1b_fineweb100b.sh`: single-/multi-node launcher (`TP_SIZE`, `NNODES`,
+  `MASTER_ADDR`). For the main configuration set `DIFFAR_ENCODER_LAYERS=9 DIFFAR_DECODER_LAYERS=10
+  DIFFAR_BLOCK_SIZE=128 DIFFAR_DECODER_CONDITIONING=prefix+cs+ar DIFFAR_ATTENTION_BACKEND=flex`
+  (launcher defaults are 14/5 layers, block 64, `tok`, `magi`). Decoding knobs: `DIFFAR_REFRESH_MODE`,
+  `PROMPT`, `NUM_SAMPLES`, `MAX_NEW_TOKENS`, `TEMPERATURE`, `TOP_K`, `TOP_P`, `SEED`.
+- `scripts/sample/sample_gpt_1b_fineweb100b.sh`, `megatron_diffar/generate_gpt.py`: the AR baseline sampler.
 
-### Supervised fine-tuning (1B)
+### MDLM baseline (1B)
 
-```bash
-# 1) build the Megatron indexed corpus from a JSONL source (eval puzzles are excluded)
-bash $REPO/scripts/prep_probe_sft_data.sh <sudoku|zebra|chem_balance|dna_design> <n_docs>
-# 2) SFT from the iter-47684 pretrained checkpoints (gpt or e2d2), identical corpus/budget
-bash $REPO/scripts/run_sft_1b.sh <gpt|e2d2> <task>
-# 3) MDLM (no decoder) baseline
-bash $REPO/scripts/run_sft_mdlm.sh <dna_design|chem_balance>
-```
-
-`run_sft_1b.sh` loads the pretrained checkpoint read-only and writes to a separate SFT root;
-knobs: `LOAD`, `CKPT_STEP`, `TRAIN_ITERS`, `LR`, `LR_MIN`, `LR_DECAY`, `MBS`, `GAS`,
-`CLEAN_W`/`NOISY_W` (clean/noisy stream loss weights, default 0.66/0.33), `NAME`, `SAVE_DIR`,
-`GPU`, `MASTER_PORT`. `orchestrate_science_sft.sh`, `orchestrate_loss_ablation_sft.sh` and
-`sequencer_science_sft.sh` chain these runs over the GPUs of one machine.
+The MDLM recipe is an additional denoising-only baseline (not reported in the paper): 19 encoder
+layers and no decoder (`--diffar-mdlm-no-decoder --diffar-decoder-conditioning self_condition`),
+parameter-matched to DiffAR-1B and GPT-1B. Train it with `scripts/pretrain/train_mdlm_1b.sh`
+(`DATA_PATH`, `TOK`, `SAVE`, `CACHE`; 64-GPU recipe) and sample with the same entry points after
+replacing the model flags; `generate_mdlm` in `megatron_diffar/generate.py` is the sampler and
+`scripts/sample/test_mdlm_sampler.py` a smoke test that needs a checkpoint trained with
+`train_mdlm_1b.sh`. No MDLM checkpoint is released.
 
 ### Pretraining
 
-Entry point: `megatron_e2d2/pretrain_e2d2_ar.py` (Megatron `pretrain()`; run with
-`torch.distributed.run`). DiffAR flags (all `--e2d2-*`): `diff-block-size`, `mask-token-id`,
+Entry point: `megatron_diffar/pretrain_diffar.py` (Megatron `pretrain()`; run with
+`torch.distributed.run`). DiffAR flags (all `--diffar-*`): `block-size`, `mask-token-id`,
 `attention-backend`, `decoder-conditioning`, `corruption-mode`, `hybrid-random-mask-prob`,
-`masked-loss-only`, `clean-stream-loss-weight`, `noisy-stream-loss-weight`, `clean-compression`,
-`clean-compression-rate`, `clean-qformer-num-layers`, `self-correction-loss-weight`,
-`self-correction-weight-mode`, `correction-loss-mode`, `correction-prediction-mode`,
-`correction-sample-temperature`, `corrector-attention`, `corrector-prefix-source`,
-`mdlm-no-decoder`, `data-format` (indexed / JSONL / memmap), `data-path`, `memmap-dtype`,
-`text-key`, `no-append-eod`.
+`masked-loss-only`, `clean-loss-weight` and `noisy-loss-weight` (the dual-stream weights $w_c$ / $w_n$;
+parser default 0.5 / 0.5, the main models use 2:1 through the launchers), `clean-compression`,
+`clean-compression-rate`, `clean-qformer-num-layers`, `mdlm-no-decoder`, `data-format`
+(indexed / JSONL / memmap), `data-path`, `memmap-dtype`, `text-key`, `no-append-eod`.
 
 | Launcher | Recipe |
 |---|---|
-| `scripts/train_e2d2_1b_fineweb100b.sh` | DiffAR 1B on FineWeb-Edu-100B; defaults `E2_LAYERS=9`, `D2_LAYERS=10`, seq 2048, 100B tokens; loss weights via `E2D2_CLEAN_STREAM_LOSS_WEIGHT` / `E2D2_NOISY_STREAM_LOSS_WEIGHT` (2:1 for the main `balance2o1` configuration); `TRAIN_DTYPE=fp8` enables FP8 |
-| `scripts/train_gpt_1b_fineweb100b.sh` | matched AR baseline (19 decoder-only layers, Megatron `pretrain_gpt.py`) |
-| `scripts/run_mdlm_1b_cloud.sh` | MDLM baseline (19 encoder layers, no decoder); 64-GPU recipe: GBS 1024, micro-batch 16, 47684 iters, LR 3e-4 cosine, wd 0.1 |
-| `scripts/train_megatron_e2d2_ar_fineweb.sh` | generic single-node example |
-| `scripts/train_e2d2_muon_deepseek_v2_lite_alltoall_dolma3_multinode.sh` | 16B DiffAR pretraining on dolma3 (Muon optimizer, multi-node) |
+| `scripts/pretrain/train_diffar_1b_fineweb100b.sh` | DiffAR 1B on FineWeb-Edu-100B; defaults `DIFFAR_ENCODER_LAYERS=9`, `DIFFAR_DECODER_LAYERS=10`, seq 2048, 100B tokens; conditioning via `DIFFAR_DECODER_CONDITIONING`, loss weights via `DIFFAR_CLEAN_LOSS_WEIGHT` / `DIFFAR_NOISY_LOSS_WEIGHT` (2:1 for the main `prefix+cs+ar` configuration); `TRAIN_DTYPE=fp8` enables FP8 |
+| `scripts/pretrain/train_gpt_1b_fineweb100b.sh` | matched AR baseline (19 decoder-only layers, Megatron `pretrain_gpt.py`) |
+| `scripts/pretrain/train_mdlm_1b.sh` | MDLM baseline (19 encoder layers, no decoder; not reported in the paper); 64-GPU recipe: GBS 1024, micro-batch 16, 47684 iters, LR 3e-4 cosine, wd 0.1 |
+| `scripts/pretrain/train_diffar_example_openwebtext.sh` | generic single-node example |
+| `scripts/pretrain/train_diffar_muon_deepseek_v2_lite_alltoall_dolma3_multinode.sh` | 16B DiffAR pretraining on dolma3 (Muon optimizer, multi-node) |
 | `scripts/midtraining_dolmino/` | 16B midtraining data preparation, training and validation (see its `README.md`) |
 
 The 1B models share hidden size 2048, FFN 5504, 16 heads, KV channels 128, RoPE, SwiGLU, RMSNorm,
@@ -209,93 +199,55 @@ Likelihood benchmarks (lm-eval, in process):
 
 ```bash
 # DiffAR; six tasks + MMLU, 0-shot unless overridden
-TASKS=hellaswag,piqa,winogrande,arc_easy,openbookqa,arc_challenge,mmlu NUM_FEWSHOT=0 E2D2_LEGACY_NUM_LAYERS=1 \
-  bash $REPO/scripts/eval_e2d2_1b_fineweb100b_hellaswag.sh
+TASKS=hellaswag,piqa,winogrande,arc_easy,openbookqa,arc_challenge,mmlu NUM_FEWSHOT=0 \
+  DIFFAR_ENCODER_LAYERS=9 DIFFAR_DECODER_LAYERS=10 DIFFAR_BLOCK_SIZE=128 \
+  DIFFAR_DECODER_CONDITIONING=prefix+cs+ar DIFFAR_ATTENTION_BACKEND=flex \
+  bash $REPO/scripts/eval/eval_diffar_1b_fineweb100b_lm_eval.sh
 # AR baseline
 TASKS=hellaswag,piqa,winogrande,arc_easy,openbookqa,arc_challenge,mmlu NUM_FEWSHOT=0 \
-  bash $REPO/scripts/eval_gpt_1b_fineweb100b_hellaswag.sh
+  bash $REPO/scripts/eval/eval_gpt_1b_fineweb100b_lm_eval.sh
 ```
 
-Both wrap `scripts/lm_eval_megatron.py` (`LM_EVAL_REQUEST_TYPE`, `LM_EVAL_BATCH_SIZE`,
-`LM_EVAL_LIMIT`, `LM_EVAL_CACHE_REQUESTS`, `LM_EVAL_BOOTSTRAP_ITERS`, `LM_EVAL_LOG_SAMPLES`,
-`LM_EVAL_KEEP_LEADING_BOS`); the DiffAR wrapper adds `E2D2_EVAL_CORRUPTION_MODE` (default
-`coarse_to_fine`) and `E2D2_EVAL_BLOCK_ALIGN_*`. Checkpoint layout and conditioning flags must match
-the run (`E2_LAYERS`, `D2_LAYERS`, `E2D2_DIFF_BLOCK_SIZE`, `E2D2_DECODER_CONDITIONING`,
-`E2D2_CLEAN_*`, `E2D2_USE_MLA`).
+Both wrap `megatron_diffar/lm_eval_adapter.py` (entry `torchrun -m megatron_diffar.lm_eval_adapter`;
+`LM_EVAL_REQUEST_TYPE`, `LM_EVAL_BATCH_SIZE`, `LM_EVAL_LIMIT`, `LM_EVAL_CACHE_REQUESTS`,
+`LM_EVAL_BOOTSTRAP_ITERS`, `LM_EVAL_LOG_SAMPLES`, `LM_EVAL_KEEP_LEADING_BOS`); the DiffAR wrapper adds
+`DIFFAR_CTF_STEP` (default 1), `DIFFAR_LIKELIHOOD_STREAM` (`noisy` or `clean`) and
+`DIFFAR_EVAL_BLOCK_ALIGN_*`. Checkpoint layout and conditioning flags must match the run
+(`DIFFAR_ENCODER_LAYERS`, `DIFFAR_DECODER_LAYERS`, `DIFFAR_BLOCK_SIZE`, `DIFFAR_DECODER_CONDITIONING`,
+`DIFFAR_CLEAN_*`, `DIFFAR_USE_MLA`); `--finetune` comes from the sidecar's `load_flags`.
 
 Likelihood scores use the stride-k coarse-to-fine protocol: the encoder is refreshed after every `k`
 emitted tokens, emitted left to right, so the summed log-probabilities are the exact likelihood of
-the stride-k refresh model (`--e2d2-coarse-to-fine-step k`; k = 128 is block refresh, k = 1 is token
-refresh at block size 128). `scripts/eval_confidence_order.py` is a drop-in stand-in for
-`scripts/lm_eval_megatron.py` that reveals one token per forward pass in confidence order
-(`DIFFAR_CTF_ORDER=confidence`; `random` is also available) and reports the exact log-likelihood
-along that order; `DIFFAR_CTF_SELFTEST=1` checks its inputs against the stock k=1 scores.
+the stride-k refresh model (`--diffar-ctf-step k`; k = 128 is block refresh, k = 1 is token
+refresh at block size 128). Token refresh in the generation launchers is `DIFFAR_REFRESH_MODE=token`.
 
-Generation benchmarks (16B and any server-based task): `tools/evaluation_e2d2/run_eval.sh` is the
+Generation benchmarks (16B and any server-based task): `tools/evaluation_diffar/run_eval.sh` is the
 unified entry (`--exp-path`, `--iters`, `--gpus`, `--tasks` / `--task-subsets`, `--task-registry`,
 `--base-port`, `--limit`, `--dry-run`, `--skip-results-update`; run with `--help` for the full
-list); it starts `tools/evaluation_e2d2/e2d2_generation_server.py` instances and runs the task registry in
-`tools/evaluation_e2d2/tasks/`. `scripts/eval_16B.sh` and `scripts/eval_16B_gen.sh` are concrete
-launchers for a 16B checkpoint (with and without one self-correction step);
-`scripts/eval_e2d2_server_pipeline.sh` and
-`scripts/eval_e2d2_muon_deepseek_v2_lite_alltoall_dolma3.sh` run the same pipeline for other
+list); it starts `tools/evaluation_diffar/diffar_generation_server.py` instances and runs the task registry in
+`tools/evaluation_diffar/tasks/`. `scripts/eval/eval_16b.sh` and `scripts/eval/eval_16b_gen.sh` are concrete
+launchers for a 16B checkpoint (`ROOT`, token refresh);
+`scripts/eval/eval_diffar_server_pipeline.sh` and
+`scripts/eval/eval_diffar_muon_deepseek_v2_lite_alltoall_dolma3.sh` run the same pipeline for other
 configurations. Results and server logs go to `RESULTS_ROOT` and `EVAL_LOG_DIR`.
 
-Science and puzzle probes (1B, in context, few-shot generation scored by exact task checkers):
-
-```bash
-# generators for SFT sources and evaluation sets
-python $REPO/scripts/gen_puzzles_bulk.py --help        # sudoku / zebra / chem / dna bulk SFT sources
-python $REPO/scripts/gen_zebra_puzzles.py --help      # logic-grid puzzles with verified unique solutions
-python $REPO/scripts/pack_probe_corpus.py --help       # JSONL -> {"text": ...} corpus for Megatron preprocess_data
-python $REPO/scripts/gen_science_eval_sets.py          # chem_balance / dna_design eval sets (640 rows each)
-python $REPO/scripts/gen_science_tier_sets.py          # easy / mid / hard tiers (264 rows each)
-```
-
-`scripts/probe_chem_balance.py` and `scripts/probe_dna_design.py` are library modules (row
-generator `make_row`, prompt formatter `format_doc`, checker `score`) imported by
-`eval_probe_megatron.py` and the generators above. Scoring takes the model's answer to be the
-**first line after the `Solution:` cue**; later lines never override it. For chemistry the first
-equation match in that line is the answer; for DNA the answer is the longest ACGT run in that line,
-and an unparsed answer scores `constraint_rate = 0`.
-
-```bash
-# DiffAR probe (n targets, 3-shot by default), GPT baseline, conditioning ablations
-bash $REPO/scripts/run_probe_1b_e2d2.sh <sudoku|zebra> [n]
-bash $REPO/scripts/run_probe_1b_gpt.sh   <sudoku|zebra> [n]
-bash $REPO/scripts/run_probe_1b_e2d2_variant.sh <tf|apf|apc|apcs|tff|balance1o2|balanced> <task> [n]
-bash $REPO/scripts/run_probe_1b_all.sh              # the gpt/e2d2 x sudoku/zebra matrix
-```
-
-All probes call `scripts/eval_probe_megatron.py` (`--probe-architecture gpt|e2d2|mdlm`,
-`--probe-task`, `--probe-file`, `--probe-max-examples`, `--probe-fewshot`, `--probe-output-path`).
-Decoding mode is selected in `run_probe_1b_e2d2.sh` with `E2D2_REFRESH=block|token|confidence`
-(default `block`) and `E2D2_PARALLEL_DECODE=1` (requires `E2D2_REFRESH=confidence`); other knobs:
-`FEWSHOT`, `MAX_NEW_TOKENS`, `CKPT_DIR`, `CKPT_STEP`, `PROBE_FILE`, `TAG`, `GPU`, `MASTER_PORT`.
-
-Benchmarks and plots: `scripts/benchmark_*_generation_speed*.py`, `benchmark_e2d2_stride.py`,
-`run_speed_test_*.py`, `benchmark_e2d2_attention_backends.py`, `benchmark_magi_e2d2_attention.py`,
-`compare_e2d2_*.py`, `benchmark_corpus_nll_ctf1.py`, `plot_*.py`, `run_fp8_training_benchmarks.sh`,
-`eval_squad_*.py`, `rescore_squad_samples.py`.
+Benchmarks and plots live in `scripts/bench/`: `benchmark_*_generation_speed*.py`, `benchmark_diffar_stride.py`,
+`run_speed_test_*.py`, `benchmark_diffar_attention_backends.py`, `benchmark_magi_diffar_attention.py`,
+`compare_diffar_*.py`, `benchmark_corpus_nll_ctf1.py`, `plot_*.py`, `run_fp8_training_benchmarks.sh`.
 
 ## Decoding protocols
 
 DiffAR generates block by block. Within a block the encoder sees the clean prefix and the current
-noisy stream; the decoder emits the block autoregressively. Three protocols are implemented:
+noisy stream; the decoder emits the block autoregressively. Two refresh protocols are implemented:
 
 | Protocol | Flags | Behaviour |
 |---|---|---|
-| **block** (default; the lm-eval protocol at k = block size) | `--e2d2-encoder-refresh block` | One encoder pass per block, then a strictly left-to-right decoder rollout of the block. Matches training; slowest |
-| **confidence** | `--e2d2-encoder-refresh confidence --e2d2-confidence-refinement-steps K` | The encoder is refreshed at each of `K` refinement steps and the decoder commits the highest-confidence subset of the remaining masked positions per step (terminal fill for leftovers) |
-| **parallel** | confidence flags + `--e2d2-parallel-decode` | One decoder forward per refinement step with the whole block decoded in parallel. A deliberate train/inference mismatch (training attends within a block causally), used as a contrast arm; no KV-cache path |
+| **block** (default) | `--diffar-refresh-mode block` | One encoder pass per block, then a strictly left-to-right decoder rollout of the block. Matches training; the lm-eval protocol at k = block size |
+| **token** | `--diffar-refresh-mode token` | The encoder is re-run after every emitted token; the lm-eval protocol at k = 1 (`--diffar-ctf-step 1`) |
 
-Token refresh (the encoder rerun after every emitted token) is scored with
-`--e2d2-coarse-to-fine-step 1` in `lm_eval_megatron.py` and `E2D2_REFRESH=token` in the probe
-launcher.
-
-Inference-time self-correction (`--e2d2-corrector-steps > 0` with `--e2d2-corrector-attention`,
-`--e2d2-corrector-prefix-source`, `--e2d2-corrector-update-mode`) adds correction passes over the
-decoded block and must match the training configuration.
+Likelihood scoring covers both with `--diffar-ctf-step k` (`megatron_diffar/lm_eval_adapter.py`); the
+stride-k generalisation of the sampler is `generate_stride` (bench flag `--diffar-refresh-stride k`,
+`scripts/bench/benchmark_diffar_stride.py`).
 
 ## Checkpoints
 
@@ -313,14 +265,14 @@ Weights are on Hugging Face at <https://huggingface.co/BellXP/DiffAR>, one direc
 Each directory is a Megatron `torch_dist`-style layout (`iter_XXXXXXXX/`,
 `latest_checkpointed_iteration.txt`) whose tensors are stored as safetensors shards with the raw
 Megatron fully qualified names, plus `metadata.json` (Megatron backend config),
-`diffar_metadata.json` (training `args`, iteration, per-tensor sha256) and a `README.md` with the
-shard sha256 and the model flags of the training launcher. Weights only: load with `--no-load-optim
---no-load-rng`. The `safetensors_dist` backend is registered by `import megatron_e2d2`, so load
-through the scripts of this repository:
+`diffar_metadata.json` (training `args`, iteration, per-tensor sha256, `load_flags`, `env`; sidecar format
+`format_version` 2) and a `README.md` with the shard sha256 and the model flags of the training
+launcher. Weights only: load with `--no-load-optim --no-load-rng`. The `safetensors_dist` backend is
+registered by `import megatron_diffar`, so load through the scripts of this repository:
 
 ```bash
 --load <hf repo>/1B-diffar --ckpt-format torch_dist --auto-detect-ckpt-format \
-  --no-load-optim --no-load-rng --finetune      # --finetune: 1B DiffAR only (see 1B inference)
+  --no-load-optim --no-load-rng --finetune      # --finetune: both 1B sidecars carry it in load_flags
 ```
 
 `--ckpt-step` is optional once the tracker file is present. To continue training from a released
@@ -334,26 +286,25 @@ With `PYTHONPATH=$REPO/third_party/Megatron-LM:$REPO`:
 
 | Test | Hardware | Checks |
 |---|---|---|
-| `python megatron_e2d2/test_hf_checkpoint.py` | CPU | safetensors checkpoint backend, exporter round-trip, determinism |
-| `python megatron_e2d2/test_compression_masks.py` | CPU | block-mask parity against the nanoGPT reference implementation at `$REPO/nanoGPT` (optional dependency) |
-| `python megatron_e2d2/test_apccs_self_correction.py` | CPU | APCCS self-correction training helpers |
-| `python megatron_e2d2/test_flex_attention_parity.py` | 1 GPU | FlexAttention parity |
-| `python megatron_e2d2/test_qformer_kv_cache.py` | 1 GPU | Q-Former clean-compression KV cache parity |
-| `python scripts/test_probe_chem_balance.py`, `python scripts/test_probe_dna_design.py` | CPU | the two science checkers (`probe_chem_balance.score`, `probe_dna_design.score`) |
-| `python scripts/test_mdlm_sampler.py <MODEL_ARGS> --load <ckpt_dir> --ckpt-step <step> --test-probe-file <jsonl>` | 1 GPU + MDLM checkpoint | invariants of the MDLM sampling path on probe prompts |
+| `python megatron_diffar/test_hf_checkpoint.py` | CPU | safetensors checkpoint backend, exporter round-trip, determinism |
+| `python megatron_diffar/test_flex_attention_parity.py` | 1 GPU | FlexAttention parity |
+| `python megatron_diffar/test_qformer_kv_cache.py` | 1 GPU | Q-Former clean-compression KV cache parity |
+| `torchrun --nproc_per_node 1 scripts/sample/test_mdlm_sampler.py <MODEL_ARGS> --load <ckpt_dir> --ckpt-step <step> --sample-temperature 0` | 1 GPU + MDLM checkpoint | invariants of the MDLM sampling path on embedded prompts (prompt preserved, no `[MASK]` committed, length, greedy reproducibility) |
 
 ## Naming
 
-The method is called DiffAR; code identifiers, flags and checkpoint names use `e2d2` so that
-released checkpoints, run directories and result files stay compatible.
+The method is called DiffAR; code identifiers, flags and checkpoint names use `diffar`. Pre-release
+names (the project's earlier name, the long conditioning ids, the old flag names) are not accepted anywhere; the mapping
+is in `megatron_diffar/README.md`.
 
 | Identifier | Meaning |
 |---|---|
-| package `megatron_e2d2` (`model.py`, `masks.py`, `data.py`, `pretrain_e2d2_ar.py`) | DiffAR model, masks, data pipeline and training entry |
-| `--e2d2-*` flags, `E2D2_*` environment variables, `e2d2` in log strings, `E2D2-AR` in comments | DiffAR options |
-| `--e2d2-decoder-conditioning ar_prefix_with_causal_clean_stream` (`apccs`: AR prefix + causal clean stream) | decoder conditioning of the main 1B configuration; run-directory suffixes `tf`, `apf`, `apc`, `apcs`, `tff`, `apccs-balanced`, `apccs-balance1o2`, `apccs-balance2o1` denote conditioning and clean:noisy loss-weighting ablations |
-| `--e2d2-mask-token-id 32000` | extra vocabulary slot for the `[MASK]` token (LLaMA vocabulary 32000 + 1) |
-| `out/e2d2_*`, `out/gpt_1b_*`, `out/sft_r12/*` | run-directory names used by the launchers (under `OUTPUT_ROOT`/`ROOT`) |
+| package `megatron_diffar` (`model.py`, `masks.py`, `data.py`, `pretrain_diffar.py`, `generate.py`, `lm_eval_adapter.py`) | DiffAR model, masks, data pipeline, training entry and samplers |
+| `--diffar-*` flags, `DIFFAR_*` environment variables | DiffAR options (launchers read the environment, entry points take the flags) |
+| `--diffar-decoder-conditioning {tok, tok+cl, prefix, prefix+cl, prefix+cs, prefix+cs+ar}` | decoder conditioning of the paper's Table 3; `prefix+cs+ar` is the main configuration (dual-stream objective, `--diffar-clean-loss-weight` / `--diffar-noisy-loss-weight`) |
+| `--diffar-refresh-mode {block,token}`, `--diffar-ctf-step k` | encoder refresh protocol and its likelihood-scoring step |
+| `--diffar-mask-token-id 32000` | extra vocabulary slot for the `[MASK]` token (LLaMA vocabulary 32000 + 1) |
+| run directories `diffar_1b_e9d10_s128_<conditioning>[_w2c1n]`, `diffar_16b_dolma3_muon_1200b[_midtrain]`, `gpt_1b_fineweb100b`, `mdlm_1b_fineweb100b` | run names used by the launchers and the sidecars' `source` field (`e9d10` = 9 encoder / 10 decoder layers, `s128` = block size 128, `w2c1n` = clean:noisy loss weights 2:1) |
 | tokenizer `huggyllama/llama-7b` | LLaMA-1 tokenizer snapshot `4782ad278652c7c71b72204d462d6d01eaaf7549` |
 
 ## License

@@ -5,7 +5,7 @@ Example:
     python tools/export_safetensors.py --src <run>/checkpoints/iter_0047684 --out <hf>/1B-gpt \
         --name 1B-gpt --tokens 100B --max-shard-gb 5
 
-Output layout (stock-loadable with `megatron_e2d2` imported):
+Output layout (stock-loadable with `megatron_diffar` imported):
     <out>/latest_checkpointed_iteration.txt
     <out>/<iter_dir>/model-0000N-of-0000M.safetensors, model.safetensors.index.json,
                       metadata.json, diffar_metadata.json, README.md
@@ -32,6 +32,7 @@ from torch.distributed.checkpoint.format_utils import _EmptyStateDictLoadPlanner
 from torch.distributed.checkpoint.metadata import BytesStorageMetadata, TensorStorageMetadata
 from torch.distributed.checkpoint.state_dict_loader import _load_state_dict
 
+SIDECAR_FORMAT_VERSION = 2  # sidecar format of diffar_metadata.json (arg keys use the current names)
 DROPPED_PREFIXES = ("optimizer", "rng_state", "per_bucket_numel")
 DROPPED_SUBSTRINGS = ("_extra_state",)
 SHARD_PATTERN = "model-{:05d}-of-{:05d}.safetensors"
@@ -226,9 +227,9 @@ README_TEMPLATE = """# DiffAR checkpoint: {name}
 | Shards | {n_shards} (`model-*.safetensors`, {total_gb:.2f} GB) |
 
 Weights are stored with **Megatron fully qualified names** (not HF `transformers` names) in
-safetensors format; load them with the Megatron scripts of the DiffAR repository
-(`scripts/sample_*_megatron.py`, `scripts/lm_eval_megatron.py`), which register the
-`safetensors_dist` checkpoint backend (`megatron_e2d2/hf_checkpoint.py`). `optimizer.*` and RNG
+safetensors format; load them with the Megatron entry points of the DiffAR repository
+(`torchrun -m megatron_diffar.generate`, `torchrun -m megatron_diffar.lm_eval_adapter`), which
+register the `safetensors_dist` checkpoint backend (`megatron_diffar/hf_checkpoint.py`). `optimizer.*` and RNG
 states are not included; the `*_extra_state` objects (empty in these checkpoints, no fp8 scales)
 are listed in `diffar_metadata.json` and reconstructed as empty by the loader.
 
@@ -283,6 +284,10 @@ def export(args: argparse.Namespace) -> int:
         return 0
 
     common = load_common(src)
+    exported_args = exportable_args(common["args"])
+    stale = sorted(k for k in exported_args if k.startswith("e2d2_"))
+    if stale:
+        raise SystemExit(f"source checkpoint predates the DiffAR rename (common.pt args {stale[:4]}...); re-export is not supported")
     iteration = int(common["iteration"])
     meta_common = {
         "iteration": iteration,
@@ -292,11 +297,11 @@ def export(args: argparse.Namespace) -> int:
     }
     diffar_meta = OrderedDict([
         ("format", "diffar-safetensors"),
-        ("format_version", 1),
+        ("format_version", SIDECAR_FORMAT_VERSION),
         ("model", args.name),
         ("iteration", iteration),
         ("source", args.source or derive_source(src)),
-        ("args", exportable_args(common["args"])),
+        ("args", exported_args),
         ("common", meta_common),
         ("load_flags", MANDATORY_LOAD_FLAGS + [f for f in (args.load_flags or []) if f not in MANDATORY_LOAD_FLAGS]),
         ("env", OrderedDict(e.split("=", 1) for e in (args.env or []))),
