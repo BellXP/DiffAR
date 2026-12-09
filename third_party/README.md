@@ -26,5 +26,5 @@ datasets and running the unit tests do not need it.
 
 MagiAttention (https://github.com/SandAI-org/MagiAttention, commit
 `36edcce`, Apache-2.0) is not vendored: it is an optional attention backend
-(`E2D2_ATTENTION_BACKEND=magi`) that compiles CUDA extensions at install
+(`DIFFAR_ATTENTION_BACKEND=magi`) that compiles CUDA extensions at install
 time. Install it separately and set `MAGI_ROOT` to use it.

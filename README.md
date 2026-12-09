@@ -308,7 +308,7 @@ is in `megatron_diffar/README.md`.
 |---|---|
 | package `megatron_diffar` (`model.py`, `masks.py`, `data.py`, `pretrain_diffar.py`, `generate.py`, `lm_eval_adapter.py`) | DiffAR model, masks, data pipeline, training entry and samplers |
 | `--diffar-*` flags, `DIFFAR_*` environment variables | DiffAR options (launchers read the environment, entry points take the flags) |
-| `--diffar-decoder-conditioning {tok, tok+cl, prefix, prefix+cl, prefix+cs, prefix+cs+ar}` | decoder conditioning of the paper's Table 3; `prefix+cs+ar` is the main configuration (dual-stream objective, `--diffar-clean-loss-weight` / `--diffar-noisy-loss-weight`) |
+| `--diffar-decoder-conditioning {tok, tok+cl, prefix, prefix+cl, prefix+cs, prefix+cs+ar}` | decoder conditioning of the paper's conditioning ablation; `prefix+cs+ar` is the main configuration (dual-stream objective, `--diffar-clean-loss-weight` / `--diffar-noisy-loss-weight`) |
 | `--diffar-refresh-mode {block,token}`, `--diffar-ctf-step k` | encoder refresh protocol and its likelihood-scoring step |
 | `--diffar-mask-token-id 32000` | extra vocabulary slot for the `[MASK]` token (LLaMA vocabulary 32000 + 1) |
 | run directories `diffar_1b_e9d10_s128_<conditioning>[_w2c1n]`, `diffar_16b_dolma3_muon_1200b[_midtrain]`, `gpt_1b_fineweb100b`, `mdlm_1b_fineweb100b` | run names used by the launchers and the sidecars' `source` field (`e9d10` = 9 encoder / 10 decoder layers, `s128` = block size 128, `w2c1n` = clean:noisy loss weights 2:1) |
@@ -318,8 +318,16 @@ is in `megatron_diffar/README.md`.
 
 MIT License; see [LICENSE](LICENSE) (Copyright (c) 2026 DiffAR Authors).
 
-The following projects are consumed at runtime through imports only and remain under their own
-licenses, all permissive and compatible with the MIT license of this repository: Megatron-LM /
-Transformer Engine (BSD-3-Clause; Megatron-LM is vendored under `third_party/` with its license
-file), PyTorch incl. FlexAttention (BSD-3-Clause), flash-attn (BSD-3-Clause), MagiAttention
-(Apache-2.0, optional), lm-eval (MIT), Hugging Face `transformers` (Apache-2.0).
+**Vendored third-party components** (under `third_party/`, each with its upstream license file; local modifications are listed in `third_party/README.md`):
+
+- Megatron-LM: BSD-3-Clause with bundled third-party MIT/BSD notices (`third_party/Megatron-LM/LICENSE`).
+- Emerging-Optimizers (optional, 16B Muon recipes): Apache-2.0 (`third_party/Emerging-Optimizers/LICENSE`).
+
+**Runtime dependencies** (imported at runtime, not vendored; remain under their own permissive licenses):
+
+- PyTorch (including FlexAttention): BSD-3-Clause.
+- Transformer Engine: Apache-2.0.
+- flash-attn: BSD-3-Clause.
+- MagiAttention (optional): Apache-2.0.
+- lm-eval: MIT.
+- Hugging Face `transformers`, `safetensors`, and `huggingface_hub`: Apache-2.0.
