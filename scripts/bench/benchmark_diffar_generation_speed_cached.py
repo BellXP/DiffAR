@@ -48,6 +48,7 @@ from megatron.training.initialize import initialize_megatron
 
 from megatron_diffar.generate import (
     BLOCK_REFRESH_CONDITIONING,
+    _build_model,
     _encode,
     _fallback_prompt_token,
     _strip_leading_bos,
@@ -79,6 +80,35 @@ _VALIDATION_PROMPT_TEXT = (
     "would become the leaders of AI research for decades."
 )
 
+
+def _add_validation_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    # _add_benchmark_args already chains _add_sampling_args.
+    parser = _add_benchmark_args(parser)
+    group = parser.add_argument_group("cached sampler validation")
+    group.add_argument(
+        "--validate-cached",
+        action="store_true",
+        help="Run cached-vs-uncached greedy validation probes before benchmarking.",
+    )
+    group.add_argument(
+        "--validation-prompt-lengths",
+        type=str,
+        default="4,32,128",
+        help="Comma-separated probe prompt token lengths for validation.",
+    )
+    group.add_argument(
+        "--validation-new-tokens",
+        type=int,
+        default=256,
+        help="Generated tokens per validation probe (greedy).",
+    )
+    group.add_argument(
+        "--validation-output-path",
+        type=str,
+        default=None,
+        help="Where to write the validation report JSON.",
+    )
+    return parser
 
 
 def _compare_generated(
