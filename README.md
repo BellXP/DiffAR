@@ -50,10 +50,26 @@ Environment used for all reported runs:
 | PyTorch | 2.10.0 (CUDA 12.8 build) |
 | Megatron-LM | commit `6d3cdc2cf0100a7c8435b78ddec8f147c56d08e8` (`megatron.core` 0.16.0rc0), vendored in `third_party/Megatron-LM/` |
 | Transformer Engine | 2.12.0 |
-| flash-attn | 2.8.3 |
+| flash-attn | 2.8.3 (optional for the default 1B inference/evaluation path) |
 | lm-eval | 0.4.11 |
 | MagiAttention | optional; only for `--diffar-attention-backend magi` (lazy import) |
 | Muon optimizer package | optional; only for the 16B Muon recipes; vendored in `third_party/Emerging-Optimizers/` |
+
+Clean `pip` installation (verified for the default 1B inference/evaluation path):
+
+```bash
+python3.11 -m venv .venv && source .venv/bin/activate
+pip install --prefer-binary torch==2.10.0 wheel ninja pybind11 packaging setuptools einops
+NVTE_FRAMEWORK=pytorch pip install --prefer-binary --no-build-isolation "transformer-engine[pytorch]==2.12.0"
+pip install --prefer-binary lm-eval==0.4.11 safetensors transformers huggingface_hub sentencepiece pyyaml protobuf
+```
+
+`flash-attn` (2.8.3), NVIDIA `apex` (`fused_weight_gradient_mlp_cuda`), and `MagiAttention` are
+optional for the default 1B inference/evaluation path (`--diffar-attention-backend flex` + TE
+`--attention-backend auto`). The inference and evaluation entry points (`megatron_diffar.generate`,
+`megatron_diffar.generate_gpt`, `megatron_diffar.lm_eval_adapter`) disable gradient accumulation
+fusion automatically; pass `--no-gradient-accumulation-fusion` if running Megatron training or
+standalone scripts without Apex.
 
 ```bash
 export PYTHONPATH=$REPO/third_party/Megatron-LM:$REPO:$PYTHONPATH

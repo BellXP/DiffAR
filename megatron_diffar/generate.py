@@ -177,6 +177,9 @@ def _add_sampling_args(parser: argparse.ArgumentParser) -> argparse.ArgumentPars
             "Requires --sample-use-kv-cache and block encoder refresh."
         ),
     )
+    # Inference-only entrypoint: disable Megatron's wgrad-accumulation fusion by
+    # default so sampling works without NVIDIA Apex's fused_weight_gradient_mlp_cuda.
+    parser.set_defaults(gradient_accumulation_fusion=False)
     return parser
 
 
@@ -211,6 +214,8 @@ def _unwrap_single_model(model):
 
 
 def _build_model():
+    # Inference never runs backward/wgrad accumulation; keep fusion off even if loaded via checkpoint args.
+    get_args().gradient_accumulation_fusion = False
     model = get_model(_diffar_model_provider, ModelType.encoder_or_decoder, wrap_with_ddp=False)
     load_checkpoint(model, optimizer=None, opt_param_scheduler=None, strict=True)
     for module in model:

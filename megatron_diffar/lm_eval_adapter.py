@@ -239,6 +239,9 @@ def _add_eval_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         default="block",
     )
     diffar.add_argument("--diffar-clean-qformer-use-kv-cache", action="store_true")
+    # Eval/inference-only entrypoint: disable Megatron's wgrad-accumulation fusion by
+    # default so evaluation works without NVIDIA Apex's fused_weight_gradient_mlp_cuda.
+    parser.set_defaults(gradient_accumulation_fusion=False)
     return parser
 
 
@@ -1211,6 +1214,8 @@ class MegatronLMEvalModel(TemplateLM):
 
 
 def _build_model(architecture: str):
+    # Eval never runs backward/wgrad accumulation; keep fusion off even if loaded via checkpoint args.
+    get_args().gradient_accumulation_fusion = False
     if architecture == "gpt":
         provider = partial(gpt_model_provider, gpt_builder)
     else:
