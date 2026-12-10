@@ -293,6 +293,7 @@ With `PYTHONPATH=$REPO/third_party/Megatron-LM:$REPO`:
 
 | Test | Hardware | Checks |
 |---|---|---|
+| `python megatron_diffar/test_diffar_core.py` | CPU | encoder/decoder mask semantics, MagiAttention range parity, dual-stream loss and per-block corruption rules |
 | `python megatron_diffar/test_hf_checkpoint.py` | CPU | safetensors checkpoint backend, exporter round-trip, determinism |
 | `python megatron_diffar/test_flex_attention_parity.py` | 1 GPU | FlexAttention parity |
 | `python megatron_diffar/test_qformer_kv_cache.py` | 1 GPU | Q-Former clean-compression KV cache parity |
