@@ -183,23 +183,36 @@ class SafetensorsReader(FileSystemReader):
                 planner.load_bytes(req, buffer)
         for relative_path, reqs in per_file.items():
             path = self.fs.concat_path(self.path, relative_path)
+            # Group slice requests that share the same stored tensor span so multi-expert
+            # checkpoints read each full tensor once instead of once per expert slice.
+            grouped_reqs: Dict[Tuple[int, int, str], List[ReadItem]] = {}
+            for req in reqs:
+                item_md = self.storage_data[req.storage_index]
+                grouped_reqs.setdefault(
+                    (item_md.offset, item_md.length, req.storage_index.fqn), []
+                ).append(req)
             with self.fs.create_stream(path, "rb") as stream:
-                for req in reqs:
-                    item_md: _StorageInfo = self.storage_data[req.storage_index]
-                    tensor_md: TensorStorageMetadata = self._metadata.state_dict_metadata[req.storage_index.fqn]
-                    stream.seek(item_md.offset)
-                    raw = stream.read(item_md.length)
-                    if len(raw) != item_md.length:
-                        raise IOError(f"short read at offset {item_md.offset}: {len(raw)} of {item_md.length} bytes")
-                    tensor = torch.frombuffer(bytearray(raw), dtype=tensor_md.properties.dtype).reshape(tensor_md.size)
-                    tensor = narrow_tensor_by_index(tensor, req.storage_offsets, req.lengths)
-                    target_tensor = planner.resolve_tensor(req).detach()
-                    if target_tensor.size() != tensor.size():
-                        raise AssertionError(
-                            f"req {req.storage_index} mismatch sizes {target_tensor.size()} vs {tensor.size()}"
+                for (offset, length, fqn), tensor_reqs in grouped_reqs.items():
+                    tensor_md: TensorStorageMetadata = self._metadata.state_dict_metadata[fqn]
+                    stream.seek(offset)
+                    raw = stream.read(length)
+                    if len(raw) != length:
+                        raise IOError(f"short read at offset {offset}: {len(raw)} of {length} bytes")
+                    base_tensor = torch.frombuffer(
+                        bytearray(raw), dtype=tensor_md.properties.dtype
+                    ).reshape(tensor_md.size)
+                    for req in tensor_reqs:
+                        slice_tensor = narrow_tensor_by_index(
+                            base_tensor, req.storage_offsets, req.lengths
                         )
-                    target_tensor.copy_(tensor)
-                    planner.commit_tensor(req, target_tensor)
+                        target_tensor = planner.resolve_tensor(req).detach()
+                        if target_tensor.size() != slice_tensor.size():
+                            raise AssertionError(
+                                f"req {req.storage_index} mismatch sizes {target_tensor.size()} vs {slice_tensor.size()}"
+                            )
+                        target_tensor.copy_(slice_tensor)
+                        planner.commit_tensor(req, target_tensor)
+                    del base_tensor, raw
         fut: Future[None] = Future()
         fut.set_result(None)
         return fut

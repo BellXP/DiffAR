@@ -894,5 +894,241 @@ class TestPerBlockDataTransforms(unittest.TestCase):
             )
 
 
+
+
+class TestDiffarRefreshStrideAndAdapter(unittest.TestCase):
+    """Verify --diffar-refresh-stride in generate_diffar and block-aligned chunking in _generate_text_diffar."""
+
+    @staticmethod
+    def _make_fake_model(vocab_size: int = 64, mask_token_id: int = 63):
+        class _FakeDiffARModel:
+            def __init__(self) -> None:
+                from types import SimpleNamespace
+
+                self.diffar_config = SimpleNamespace(
+                    decoder_conditioning="prefix",
+                    clean_compression="none",
+                    clean_compression_rate=1,
+                )
+                self.encode_calls: list[tuple[int, int]] = []
+
+            def _encode(self, clean_input_ids, noisy_input_ids, encoder_attention_mask):
+                del encoder_attention_mask
+                seq_len = noisy_input_ids.size(1)
+                block_size = self._block_size
+                block_start = seq_len - block_size
+                revealed = int((noisy_input_ids[0, block_start:] != mask_token_id).sum().item())
+                self.encode_calls.append((block_start, revealed))
+                # Deterministic hidden state depending on both clean and noisy tokens so
+                # different encoder refresh timings produce distinct downstream logits.
+                bsz = noisy_input_ids.size(0)
+                base = (noisy_input_ids.float() * 0.37 + clean_input_ids.float() * 0.13).unsqueeze(-1)
+                h = torch.cat([base, base + 1.0, base * 0.5, torch.full((bsz, seq_len, 1), float(revealed + 1))], dim=-1)
+                return h.transpose(0, 1).contiguous()
+
+            def _decode(
+                self,
+                decoder_input_ids,
+                encoder_hidden_states,
+                decoder_attention_mask,
+                prefix_input_ids=None,
+                clean_encoder_hidden_states=None,
+                noisy_position_offset=0,
+            ):
+                del decoder_attention_mask, clean_encoder_hidden_states, noisy_position_offset
+                enc_bt = encoder_hidden_states.transpose(0, 1)
+                dec_f = decoder_input_ids.float().unsqueeze(-1)
+                pref_f = prefix_input_ids.float().unsqueeze(-1) if prefix_input_ids is not None else 0.0
+                h = enc_bt + 0.1 * dec_f + 0.05 * pref_f
+                return h.transpose(0, 1).contiguous()
+
+            def shared_embedding_or_output_weight(self):
+                return None
+
+            def lm_head(self, decoder_hidden_states, word_embeddings_weight=None):
+                del word_embeddings_weight
+                # Map (seq, bsz, 4) -> deterministic logits over [0, vocab_size - 1)
+                seq_len, bsz, _ = decoder_hidden_states.shape
+                logits = torch.full((seq_len, bsz, vocab_size), -1e4, dtype=torch.float32)
+                scores = decoder_hidden_states.sum(dim=-1)
+                pos = torch.arange(seq_len, dtype=torch.float32).unsqueeze(1)
+                for tok in range(vocab_size - 1):
+                    logits[:, :, tok] = -torch.abs(((scores * 7.0 + pos * 3.0) % float(vocab_size - 1)) - float(tok))
+                return logits
+
+        return _FakeDiffARModel()
+
+    @staticmethod
+    def _make_args(
+        *,
+        block_size: int = 16,
+        seq_length: int = 64,
+        max_new_tokens: int = 32,
+        refresh_mode: str = "block",
+        refresh_stride: int = 0,
+        vocab_size: int = 64,
+        mask_token_id: int = 63,
+    ):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            diffar_block_size=block_size,
+            diffar_mask_token_id=mask_token_id,
+            sample_max_new_tokens=max_new_tokens,
+            seq_length=seq_length,
+            diffar_refresh_mode=refresh_mode,
+            diffar_refresh_stride=refresh_stride,
+            diffar_decoder_conditioning="prefix",
+            diffar_attention_backend="dense",
+            diffar_clean_compression="none",
+            diffar_clean_compression_rate=1,
+            diffar_clean_qformer_num_layers=1,
+            diffar_mdlm_no_decoder=False,
+            sample_use_kv_cache=False,
+            sample_use_encoder_kv_cache=False,
+            sample_temperature=0.0,
+            sample_top_k=0,
+            sample_top_p=1.0,
+            sample_valid_vocab_size=vocab_size - 1,
+            vocab_size=vocab_size,
+            padded_vocab_size=vocab_size,
+            seed=1234,
+        )
+
+    def test_generate_diffar_refresh_stride_equivalence_and_offsets(self) -> None:
+        from megatron_diffar.generate import generate_diffar
+
+        block_size = 16
+        prompt = torch.tensor([[1, 2, 3, 4, 5]], dtype=torch.long)  # residual = 5
+
+        with (
+            mock.patch("megatron_diffar.generate.parallel_state.get_tensor_model_parallel_world_size", return_value=1),
+            mock.patch("megatron_diffar.generate.parallel_state.get_tensor_model_parallel_rank", return_value=0),
+        ):
+            # 1) refresh_stride == block_size matches block mode identically and encodes once per block.
+            m_block = self._make_fake_model()
+            m_block._block_size = block_size
+            out_block = generate_diffar(
+                m_block, prompt, None,
+                self._make_args(block_size=block_size, max_new_tokens=27, refresh_mode="block", refresh_stride=0),
+            )
+            m_stride_b = self._make_fake_model()
+            m_stride_b._block_size = block_size
+            out_stride_b = generate_diffar(
+                m_stride_b, prompt, None,
+                self._make_args(block_size=block_size, max_new_tokens=27, refresh_mode="block", refresh_stride=block_size),
+            )
+            self.assertTrue(torch.equal(out_block, out_stride_b))
+            self.assertEqual(m_block.encode_calls, [(0, 5), (16, 0)])
+            self.assertEqual(m_stride_b.encode_calls, m_block.encode_calls)
+
+            # 2) refresh_stride == 1 matches token mode identically and encodes every token.
+            m_tok = self._make_fake_model()
+            m_tok._block_size = block_size
+            out_tok = generate_diffar(
+                m_tok, prompt, None,
+                self._make_args(block_size=block_size, max_new_tokens=27, refresh_mode="token", refresh_stride=0),
+            )
+            m_stride_1 = self._make_fake_model()
+            m_stride_1._block_size = block_size
+            out_stride_1 = generate_diffar(
+                m_stride_1, prompt, None,
+                self._make_args(block_size=block_size, max_new_tokens=27, refresh_mode="block", refresh_stride=1),
+            )
+            self.assertTrue(torch.equal(out_tok, out_stride_1))
+            expected_tok_calls = [(0, o) for o in range(5, 16)] + [(16, o) for o in range(0, 16)]
+            self.assertEqual(m_tok.encode_calls, expected_tok_calls)
+            self.assertEqual(m_stride_1.encode_calls, expected_tok_calls)
+
+            # 3) refresh_stride == 8 with nonzero residual encodes at residual, residual+8, ...
+            m_stride_8 = self._make_fake_model()
+            m_stride_8._block_size = block_size
+            _ = generate_diffar(
+                m_stride_8, prompt, None,
+                self._make_args(block_size=block_size, max_new_tokens=27, refresh_mode="block", refresh_stride=8),
+            )
+            self.assertEqual(m_stride_8.encode_calls, [(0, 5), (0, 13), (16, 0), (16, 8)])
+
+            # 4) Validation guards.
+            with self.assertRaises(ValueError):
+                generate_diffar(
+                    m_stride_8, prompt, None,
+                    self._make_args(block_size=block_size, refresh_mode="block", refresh_stride=-1),
+                )
+            with self.assertRaises(ValueError):
+                generate_diffar(
+                    m_stride_8, prompt, None,
+                    self._make_args(block_size=block_size, refresh_mode="token", refresh_stride=8),
+                )
+
+    def test_lm_eval_adapter_generate_text_diffar_block_aligned_chunks(self) -> None:
+        from megatron_diffar.generate import generate_diffar
+        from megatron_diffar.lm_eval_adapter import MegatronLMEvalModel
+
+        class _FakeTokenizer:
+            def detokenize(self, ids):
+                return "".join(f"[{int(i)}]" for i in ids)
+
+        block_size = 16
+        prompt = torch.arange(1, 22, dtype=torch.long).unsqueeze(0)  # len=21 -> residual=5 in block 1
+        max_gen_toks = 35
+
+        with (
+            mock.patch("megatron_diffar.generate.parallel_state.get_tensor_model_parallel_world_size", return_value=1),
+            mock.patch("megatron_diffar.generate.parallel_state.get_tensor_model_parallel_rank", return_value=0),
+        ):
+            for refresh_mode, refresh_stride, expected_calls in [
+                ("block", 0, [(16, 5), (32, 0), (48, 0)]),
+                ("block", 8, [(16, 5), (16, 13), (32, 0), (32, 8), (48, 0), (48, 8)]),
+                ("token", 0, [(16, o) for o in range(5, 16)] + [(32, o) for o in range(0, 16)] + [(48, o) for o in range(0, 16)]),
+            ]:
+                # Single continuous generate_diffar reference
+                m_ref = self._make_fake_model()
+                m_ref._block_size = block_size
+                args_ref = self._make_args(
+                    block_size=block_size,
+                    seq_length=64,
+                    max_new_tokens=max_gen_toks,
+                    refresh_mode=refresh_mode,
+                    refresh_stride=refresh_stride,
+                )
+                ref_ids = generate_diffar(m_ref, prompt, None, args_ref)[0, prompt.size(1) :].tolist()
+
+                # Chunked _generate_text_diffar without hitting an early stop
+                m_chunked = self._make_fake_model()
+                m_chunked._block_size = block_size
+                adapter = MegatronLMEvalModel.__new__(MegatronLMEvalModel)
+                adapter.model = m_chunked
+                adapter.tokenizer = _FakeTokenizer()
+                adapter.architecture = "diffar"
+                adapter.device = torch.device("cpu")
+                adapter.args = self._make_args(
+                    block_size=block_size,
+                    seq_length=64,
+                    max_new_tokens=max_gen_toks,
+                    refresh_mode=refresh_mode,
+                    refresh_stride=refresh_stride,
+                )
+
+                out_text = adapter._generate_text_diffar(
+                    prompt, prompt.size(1), max_gen_toks, until=["__NEVER__"], gen_kwargs={}
+                )
+                self.assertEqual(out_text, "".join(f"[{int(i)}]" for i in ref_ids))
+                self.assertEqual(m_chunked.encode_calls, expected_calls)
+                self.assertEqual(m_chunked.encode_calls, m_ref.encode_calls)
+
+                # Early stop sequence trims cleanly at the first matching stop occurrence.
+                full_ref_text = "".join(f"[{int(i)}]" for i in ref_ids)
+                stop_token = f"[{int(ref_ids[15])}]"
+                expected_early = full_ref_text[: full_ref_text.find(stop_token)]
+                m_early = self._make_fake_model()
+                m_early._block_size = block_size
+                adapter.model = m_early
+                early_text = adapter._generate_text_diffar(
+                    prompt, prompt.size(1), max_gen_toks, until=[stop_token], gen_kwargs={}
+                )
+                self.assertEqual(early_text, expected_early)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -238,6 +238,15 @@ def _add_eval_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         choices=["block", "token"],
         default="block",
     )
+    diffar.add_argument(
+        "--diffar-refresh-stride",
+        type=int,
+        default=0,
+        help=(
+            "Optional encoder refresh stride k >= 1 within each block when "
+            "--diffar-refresh-mode block; 0 uses default block/token refresh mode."
+        ),
+    )
     diffar.add_argument("--diffar-clean-qformer-use-kv-cache", action="store_true")
     # Eval/inference-only entrypoint: disable Megatron's wgrad-accumulation fusion by
     # default so evaluation works without NVIDIA Apex's fused_weight_gradient_mlp_cuda.
@@ -613,7 +622,8 @@ class MegatronLMEvalModel(TemplateLM):
         new_ids: list[int] = []
 
         while generated < max_gen_toks:
-            chunk = min(block_size, max_gen_toks - generated)
+            rem_in_block = block_size - (current_prompt_len % block_size)
+            chunk = min(rem_in_block, max_gen_toks - generated)
             overrides = self._generation_overrides(gen_kwargs, chunk)
             output_ids = self._run_generation(current_prompt, current_prompt_len, overrides)
             new_ids.extend(output_ids[current_prompt_len:])

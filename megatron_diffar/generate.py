@@ -135,6 +135,15 @@ def _add_sampling_args(parser: argparse.ArgumentParser) -> argparse.ArgumentPars
         default="block",
     )
     sample.add_argument(
+        "--diffar-refresh-stride",
+        type=int,
+        default=0,
+        help=(
+            "Optional encoder refresh stride k >= 1 within each block when "
+            "--diffar-refresh-mode block; 0 uses default block/token refresh mode."
+        ),
+    )
+    sample.add_argument(
         "--diffar-mdlm-steps",
         type=int,
         default=16,
@@ -1241,6 +1250,11 @@ def generate_diffar(model, prompt: torch.Tensor, tokenizer, args) -> torch.Tenso
     initial_residual = initial_curr_len % block_size
     n_blocks = math.ceil((max_new_tokens + initial_residual) / block_size)
     encoder_refresh = args.diffar_refresh_mode
+    refresh_stride = int(getattr(args, "diffar_refresh_stride", 0) or 0)
+    if refresh_stride < 0:
+        raise ValueError(f"--diffar-refresh-stride must be non-negative, got {refresh_stride}")
+    if refresh_stride > 0 and encoder_refresh != "block":
+        raise ValueError("--diffar-refresh-stride requires --diffar-refresh-mode block")
     masks_cache: dict = {}
     generator = torch.Generator(device=device)
     generator.manual_seed(int(args.seed))
@@ -1323,12 +1337,15 @@ def generate_diffar(model, prompt: torch.Tensor, tokenizer, args) -> torch.Tenso
             return logits[:, offset if clean_stream_mode else block_start + offset, :]
 
         block_tokens = []
-        if encoder_refresh == "block":
+        if refresh_stride == 0 and encoder_refresh == "block":
             clean_encoder_hidden_states, encoder_hidden_states = encode_current_noisy()
         else:
             clean_encoder_hidden_states, encoder_hidden_states = None, None
         for offset in range(residual, block_size):
-            if encoder_refresh == "token":
+            if refresh_stride > 0:
+                if offset == residual or (offset - residual) % refresh_stride == 0:
+                    clean_encoder_hidden_states, encoder_hidden_states = encode_current_noisy()
+            elif encoder_refresh == "token":
                 clean_encoder_hidden_states, encoder_hidden_states = encode_current_noisy()
             logits = decode_current_logits(
                 decoder_input,

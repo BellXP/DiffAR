@@ -472,6 +472,7 @@ if [[ "${DIFFAR_LIKELIHOOD_STREAM}" == "clean" && "${DIFFAR_DECODER_CONDITIONING
   exit 1
 fi
 DIFFAR_REFRESH_MODE="${DIFFAR_REFRESH_MODE:-block}"
+DIFFAR_REFRESH_STRIDE="${DIFFAR_REFRESH_STRIDE:-0}"
 DIFFAR_CLEAN_QFORMER_USE_KV_CACHE="${DIFFAR_CLEAN_QFORMER_USE_KV_CACHE:-0}"
 
 MOE_NUM_EXPERTS="${MOE_NUM_EXPERTS:-${CKPT_MOE_NUM_EXPERTS:-64}}"
@@ -651,6 +652,9 @@ GENERATION_ARGS=(
   --sample-top-p "${SAMPLE_TOP_P}"
   --diffar-refresh-mode "${DIFFAR_REFRESH_MODE}"
 )
+if [[ "${DIFFAR_REFRESH_STRIDE}" != "0" ]]; then
+  GENERATION_ARGS+=(--diffar-refresh-stride "${DIFFAR_REFRESH_STRIDE}")
+fi
 if [[ "${SAMPLE_VALID_VOCAB_SIZE}" != "none" ]]; then
   GENERATION_ARGS+=(--sample-valid-vocab-size "${SAMPLE_VALID_VOCAB_SIZE}")
 fi
@@ -701,7 +705,7 @@ EXTRA_ARGS+=("$@")
   echo "Distributed workers: ${WORLD_SIZE} (${GPUS_PER_NODE}/node x ${NNODES} node(s))"
   echo "DiffAR: block=${DIFFAR_BLOCK_SIZE}, backend=${DIFFAR_ATTENTION_BACKEND}, conditioning=${DIFFAR_DECODER_CONDITIONING}"
   if [[ "${LM_EVAL_REQUEST_TYPE}" == "generate" ]]; then
-    echo "Generation: max_tokens=${LM_EVAL_GEN_MAX_TOKENS}, cap_task_max=${LM_EVAL_CAP_TASK_GEN_MAX_TOKENS}, temperature=${SAMPLE_TEMPERATURE}, top_k=${SAMPLE_TOP_K}, top_p=${SAMPLE_TOP_P}, encoder_refresh=${DIFFAR_REFRESH_MODE}"
+    echo "Generation: max_tokens=${LM_EVAL_GEN_MAX_TOKENS}, cap_task_max=${LM_EVAL_CAP_TASK_GEN_MAX_TOKENS}, temperature=${SAMPLE_TEMPERATURE}, top_k=${SAMPLE_TOP_K}, top_p=${SAMPLE_TOP_P}, encoder_refresh=${DIFFAR_REFRESH_MODE}, refresh_stride=${DIFFAR_REFRESH_STRIDE}"
   else
     echo "DiffAR likelihood stream: ${DIFFAR_LIKELIHOOD_STREAM}"
     echo "DiffAR likelihood scoring: coarse-to-fine step k=${DIFFAR_CTF_STEP}"
