@@ -179,6 +179,12 @@ def _add_sampling_args(parser: argparse.ArgumentParser) -> argparse.ArgumentPars
         ),
     )
     sample.add_argument(
+        "--sample-stop-on-eos",
+        action="store_true",
+        default=False,
+        help="Stop generation immediately when EOS/EOD is emitted (batch_size == 1).",
+    )
+    sample.add_argument(
         "--sample-use-encoder-kv-cache",
         action="store_true",
         help=(
@@ -722,6 +728,79 @@ def _dense_attention_from_megatron_mask(
     return output.view(output.size(0), output.size(1), -1)
 
 
+def _sdpa_from_bhsd_cache(
+    query_sbhd: torch.Tensor,
+    key_bhsd: torch.Tensor,
+    value_bhsd: torch.Tensor,
+    cur_len: int,
+    attn_bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Run SDPA directly on pre-allocated [B, H_kv, max_kv, D] buffers without permute/cat copies."""
+    q = query_sbhd.permute(1, 2, 0, 3).contiguous()
+    k = key_bhsd[:, :, :cur_len, :]
+    v = value_bhsd[:, :, :cur_len, :]
+    enable_gqa = q.size(1) != k.size(1)
+    output = F.scaled_dot_product_attention(
+        q,
+        k,
+        v,
+        attn_mask=attn_bias,
+        dropout_p=0.0,
+        enable_gqa=enable_gqa,
+    )
+    output = output.permute(2, 0, 1, 3).contiguous()
+    return output.view(output.size(0), output.size(1), -1)
+
+
+def _append_sbhd_to_bhsd_buffer(
+    cache: dict,
+    key_sbhd: torch.Tensor,
+    value_sbhd: torch.Tensor,
+    *,
+    min_capacity: int = 64,
+) -> None:
+    """Append [S_new, B, H_kv, D] KV slice into pre-allocated [B, H_kv, cap, D] buffers."""
+    s_new, bsz, n_heads, head_dim = key_sbhd.shape
+    cur_len = int(cache.get("buf_len", 0))
+    k_buf = cache.get("k_buf")
+    v_buf = cache.get("v_buf")
+    needed = cur_len + s_new
+    if k_buf is None or needed > k_buf.size(2):
+        new_cap = max(
+            int(cache.get("buf_capacity", min_capacity)),
+            needed,
+            (cur_len * 2) if k_buf is not None else min_capacity,
+        )
+        new_k = torch.empty((bsz, n_heads, new_cap, head_dim), dtype=key_sbhd.dtype, device=key_sbhd.device)
+        new_v = torch.empty_like(new_k)
+        if k_buf is not None and cur_len > 0:
+            new_k[:, :, :cur_len, :].copy_(k_buf[:, :, :cur_len, :])
+            new_v[:, :, :cur_len, :].copy_(v_buf[:, :, :cur_len, :])
+        k_buf, v_buf = new_k, new_v
+        cache["k_buf"] = k_buf
+        cache["v_buf"] = v_buf
+        cache["buf_capacity"] = new_cap
+    if s_new > 0:
+        k_buf[:, :, cur_len:needed, :].copy_(key_sbhd.permute(1, 2, 0, 3))
+        v_buf[:, :, cur_len:needed, :].copy_(value_sbhd.permute(1, 2, 0, 3))
+        cache["buf_len"] = needed
+
+
+def _resolve_stop_eos_token_id(tokenizer, args) -> int | None:
+    if not getattr(args, "sample_stop_on_eos", False):
+        return None
+    explicit = getattr(args, "sample_eos_token_id", None)
+    if explicit is not None:
+        return int(explicit)
+    if tokenizer is None:
+        return None
+    for attr in ("eod", "eos_id", "eos_token_id"):
+        val = getattr(tokenizer, attr, None)
+        if val is not None:
+            return int(val)
+    return None
+
+
 def _init_diffar_encoder_cache(model) -> dict:
     num_layers = len(model.encoder.layers)
     return {
@@ -935,6 +1014,28 @@ def _clean_encoder_hidden_from_cache(cache: dict) -> torch.Tensor | None:
     return cache["clean_hidden_states"]
 
 
+def _init_diffar_decoder_clean_kv_state(model) -> dict:
+    num_layers = len(model.decoder.layers)
+    return {
+        "cached_ctx_len": 0,
+        "cached_tok_len": 0,
+        "window_origin_tok": 0,
+        "cached_tokens": None,
+        "layer_keys": [None] * num_layers,
+        "layer_values": [None] * num_layers,
+    }
+
+
+def _reset_diffar_decoder_clean_kv_state(state: dict) -> None:
+    state["cached_ctx_len"] = 0
+    state["cached_tok_len"] = 0
+    state["window_origin_tok"] = 0
+    state["cached_tokens"] = None
+    for i in range(len(state["layer_keys"])):
+        state["layer_keys"][i] = None
+        state["layer_values"][i] = None
+
+
 def _build_diffar_decoder_static_cache(
     model,
     context_hidden_states: torch.Tensor,
@@ -944,38 +1045,102 @@ def _build_diffar_decoder_static_cache(
     context_rope_positions: torch.Tensor | None = None,
     clean_len: int | None = None,
     clean_context_len: int | None = None,
+    block_size: int | None = None,
+    persistent_clean_kv: dict | None = None,
+    current_clean_tokens: torch.Tensor | None = None,
+    window_origin_tok: int = 0,
 ):
     base_rope = model._rope(seq_len) if model.position_embedding_type == "rope" else None
     layer_caches = []
     context_len = context_hidden_states.size(0)
-    for layer in model.decoder.layers:
-        attention = layer.cross_attention
-        context_key, context_value = _project_cross_attention_kv(attention, context_hidden_states)
-        if base_rope is not None:
-            apply_rope_fn = _apply_rope_unfused if context_rope_positions is not None else _apply_rope
-            context_key = apply_rope_fn(
-                model,
-                context_key,
-                (
-                    base_rope[context_rope_positions].contiguous()
-                    if context_rope_positions is not None
-                    else base_rope[context_start : context_start + context_len]
-                ),
+    alloc_block = int(block_size) if block_size is not None else 64
+
+    prev_ctx_len = 0
+    if persistent_clean_kv is not None:
+        cached_tok_len = int(persistent_clean_kv["cached_tok_len"])
+        if (
+            int(window_origin_tok) != int(persistent_clean_kv["window_origin_tok"])
+            or context_len < int(persistent_clean_kv["cached_ctx_len"])
+            or (
+                cached_tok_len > 0
+                and current_clean_tokens is not None
+                and (
+                    current_clean_tokens.size(1) < cached_tok_len
+                    or not torch.equal(
+                        persistent_clean_kv["cached_tokens"],
+                        current_clean_tokens[:, :cached_tok_len],
+                    )
+                )
             )
-        layer_caches.append(
-            {
-                "context_key": context_key,
-                "context_value": context_value,
-                "context_start": int(context_start),
-                "context_len": int(context_len),
-                "clean_len": clean_len,
-                "clean_context_len": clean_context_len,
-                "prefix_keys": [],
-                "prefix_values": [],
-                "decoder_keys": [],
-                "decoder_values": [],
-            }
-        )
+        ):
+            _reset_diffar_decoder_clean_kv_state(persistent_clean_kv)
+        prev_ctx_len = int(persistent_clean_kv["cached_ctx_len"])
+
+    for layer_idx, layer in enumerate(model.decoder.layers):
+        attention = layer.cross_attention
+        if persistent_clean_kv is not None:
+            if context_len > prev_ctx_len:
+                delta_hidden = context_hidden_states[prev_ctx_len:context_len]
+                delta_key, delta_value = _project_cross_attention_kv(attention, delta_hidden)
+                if base_rope is not None:
+                    apply_rope_fn = _apply_rope_unfused if context_rope_positions is not None else _apply_rope
+                    delta_pos = (
+                        base_rope[context_rope_positions[prev_ctx_len:context_len]].contiguous()
+                        if context_rope_positions is not None
+                        else base_rope[context_start + prev_ctx_len : context_start + context_len]
+                    )
+                    delta_key = apply_rope_fn(model, delta_key, delta_pos)
+                old_k = persistent_clean_kv["layer_keys"][layer_idx]
+                old_v = persistent_clean_kv["layer_values"][layer_idx]
+                context_key = delta_key if old_k is None else torch.cat([old_k, delta_key], dim=0)
+                context_value = delta_value if old_v is None else torch.cat([old_v, delta_value], dim=0)
+                persistent_clean_kv["layer_keys"][layer_idx] = context_key
+                persistent_clean_kv["layer_values"][layer_idx] = context_value
+            else:
+                context_key = persistent_clean_kv["layer_keys"][layer_idx]
+                context_value = persistent_clean_kv["layer_values"][layer_idx]
+        else:
+            context_key, context_value = _project_cross_attention_kv(attention, context_hidden_states)
+            if base_rope is not None:
+                apply_rope_fn = _apply_rope_unfused if context_rope_positions is not None else _apply_rope
+                context_key = apply_rope_fn(
+                    model,
+                    context_key,
+                    (
+                        base_rope[context_rope_positions].contiguous()
+                        if context_rope_positions is not None
+                        else base_rope[context_start : context_start + context_len]
+                    ),
+                )
+
+        cap = context_len + (2 * alloc_block if clean_len is not None else alloc_block)
+        cache_entry = {
+            "context_key": context_key,
+            "context_value": context_value,
+            "context_start": int(context_start),
+            "context_len": int(context_len),
+            "clean_len": clean_len,
+            "clean_context_len": clean_context_len,
+            "prefix_keys": [],
+            "prefix_values": [],
+            "decoder_keys": [],
+            "decoder_values": [],
+            "buf_capacity": cap,
+            "buf_len": 0,
+            "k_buf": None,
+            "v_buf": None,
+            "keep_prefix_lists": False,
+        }
+        if context_key is not None and context_key.size(0) > 0:
+            _append_sbhd_to_bhsd_buffer(cache_entry, context_key, context_value, min_capacity=cap)
+        layer_caches.append(cache_entry)
+
+    if persistent_clean_kv is not None:
+        persistent_clean_kv["cached_ctx_len"] = context_len
+        persistent_clean_kv["window_origin_tok"] = int(window_origin_tok)
+        if current_clean_tokens is not None:
+            persistent_clean_kv["cached_tok_len"] = int(current_clean_tokens.size(1))
+            persistent_clean_kv["cached_tokens"] = current_clean_tokens.clone()
     return layer_caches, base_rope
 
 
@@ -994,8 +1159,16 @@ def _append_prefix_token_to_decoder_cache(
         if base_rope is not None:
             position_rope = base_rope[position : position + 1]
             prefix_key = _apply_rope(model, prefix_key, position_rope)
-        cache["prefix_keys"].append(prefix_key)
-        cache["prefix_values"].append(prefix_value)
+        if cache.get("keep_prefix_lists", True):
+            cache["prefix_keys"].append(prefix_key)
+            cache["prefix_values"].append(prefix_value)
+        if "buf_capacity" in cache:
+            _append_sbhd_to_bhsd_buffer(
+                cache,
+                prefix_key,
+                prefix_value,
+                min_capacity=int(cache["buf_capacity"]),
+            )
 
 
 def _decode_one_diffar_token_cached(
@@ -1026,59 +1199,51 @@ def _decode_one_diffar_token_cached(
             query = _apply_rope(model, query, position_rope)
             decoder_key = _apply_rope(model, decoder_key, position_rope)
 
-        cache["decoder_keys"].append(decoder_key)
-        cache["decoder_values"].append(decoder_value)
+        _append_sbhd_to_bhsd_buffer(
+            cache,
+            decoder_key,
+            decoder_value,
+            min_capacity=int(cache.get("buf_capacity", 64)),
+        )
         if cache["clean_len"] is None:
-            key_parts = [cache["context_key"], *cache["decoder_keys"]]
-            value_parts = [cache["context_value"], *cache["decoder_values"]]
-            mask_parts = [
-                decoder_mask[
-                    :,
-                    :,
-                    position : position + 1,
-                    cache["context_start"] : cache["context_start"] + cache["context_len"],
+            dec_len = int(cache["buf_len"]) - int(cache["context_len"])
+            mask = torch.cat(
+                [
+                    decoder_mask[
+                        :,
+                        :,
+                        position : position + 1,
+                        cache["context_start"] : cache["context_start"] + cache["context_len"],
+                    ],
+                    decoder_mask[
+                        :,
+                        :,
+                        position : position + 1,
+                        seq_len + block_start : seq_len + block_start + dec_len,
+                    ],
                 ],
-                decoder_mask[
-                    :,
-                    :,
-                    position : position + 1,
-                    seq_len + block_start : seq_len + position + 1,
-                ],
-            ]
+                dim=-1,
+            )
+            attn_bias = torch.zeros(mask.shape, dtype=query.dtype, device=query.device).masked_fill(
+                mask, float("-inf")
+            )
+            context_layer = _sdpa_from_bhsd_cache(
+                query,
+                cache["k_buf"],
+                cache["v_buf"],
+                int(cache["buf_len"]),
+                attn_bias=attn_bias,
+            )
         else:
-            clean_len = int(cache["clean_len"])
-            clean_context_len = int(cache["clean_context_len"] or 0)
-            prefix_len = len(cache["prefix_keys"])
-            decoder_len = len(cache["decoder_keys"])
-            key_parts = [
-                cache["context_key"],
-                *cache["prefix_keys"],
-                *cache["decoder_keys"],
-            ]
-            value_parts = [
-                cache["context_value"],
-                *cache["prefix_values"],
-                *cache["decoder_values"],
-            ]
-            mask_parts = [
-                decoder_mask[:, :, position : position + 1, 0:clean_context_len],
-                decoder_mask[
-                    :,
-                    :,
-                    position : position + 1,
-                    clean_len + block_start : clean_len + block_start + prefix_len,
-                ],
-                decoder_mask[
-                    :,
-                    :,
-                    position : position + 1,
-                    clean_len + seq_len + block_start : clean_len + seq_len + block_start + decoder_len,
-                ],
-            ]
-        key = torch.cat(key_parts, dim=0)
-        value = torch.cat(value_parts, dim=0)
-        mask = torch.cat(mask_parts, dim=-1)
-        context_layer = _dense_attention_from_megatron_mask(query, key, value, mask)
+            # In prefix+cl mode every cached entry (clean latents, earlier prefix tokens,
+            # and causal noisy tokens <= position) is visible, so attn_bias is None.
+            context_layer = _sdpa_from_bhsd_cache(
+                query,
+                cache["k_buf"],
+                cache["v_buf"],
+                int(cache["buf_len"]),
+                attn_bias=None,
+            )
         attention_output_with_bias = attention.linear_proj(context_layer)
 
         with layer.bias_dropout_add_exec_handler():
@@ -1259,8 +1424,11 @@ def generate_diffar(model, prompt: torch.Tensor, tokenizer, args) -> torch.Tenso
     generator = torch.Generator(device=device)
     generator.manual_seed(int(args.seed))
 
+    stop_eos_id = _resolve_stop_eos_token_id(tokenizer, args)
     out = prompt
     valid_vocab_size = None
+    emitted_new_tokens = 0
+    stop_now = False
 
     for _ in range(n_blocks):
         x0 = out[:, -max_prefix_len:] if max_prefix_len > 0 else out[:, :0]
@@ -1358,11 +1526,23 @@ def generate_diffar(model, prompt: torch.Tensor, tokenizer, args) -> torch.Tenso
                 valid_vocab_size = _infer_valid_vocab_size(args, tokenizer, step_logits.size(-1))
             token = _sample_token_synced(step_logits, generator, args, valid_vocab_size)
             block_tokens.append(token)
+            emitted_new_tokens += 1
+            hit_eos = (
+                stop_eos_id is not None
+                and batch_size == 1
+                and int(token[0, 0].item()) == stop_eos_id
+            )
+            if emitted_new_tokens >= max_new_tokens or hit_eos:
+                stop_now = True
+                break
             noisy[:, block_start + offset] = token.squeeze(1)
             if offset + 1 < block_size:
                 decoder_input[:, block_start + offset + 1] = token.squeeze(1)
 
-        out = torch.cat([out, torch.cat(block_tokens, dim=1)], dim=1)
+        if block_tokens:
+            out = torch.cat([out, torch.cat(block_tokens, dim=1)], dim=1)
+        if stop_now:
+            break
 
     return out[:, : prompt.size(1) + max_new_tokens]
 
@@ -1437,8 +1617,11 @@ def generate_diffar_cached(model, prompt: torch.Tensor, tokenizer, args) -> torc
     generator = torch.Generator(device=device)
     generator.manual_seed(int(args.seed))
 
+    stop_eos_id = _resolve_stop_eos_token_id(tokenizer, args)
     out = prompt
     valid_vocab_size = None
+    emitted_new_tokens = 0
+    stop_now = False
     encoder_cache = (
         _init_diffar_encoder_cache(model)
         if getattr(args, "sample_use_encoder_kv_cache", False)
@@ -1453,8 +1636,14 @@ def generate_diffar_cached(model, prompt: torch.Tensor, tokenizer, args) -> torc
         )
         else None
     )
+    dec_clean_kv_state = (
+        _init_diffar_decoder_clean_kv_state(model)
+        if args.diffar_decoder_conditioning == "prefix+cl"
+        else None
+    )
 
     for _ in range(n_blocks):
+        window_origin_tok = max(out.size(1) - max_prefix_len, 0) if max_prefix_len > 0 else out.size(1)
         x0 = out[:, -max_prefix_len:] if max_prefix_len > 0 else out[:, :0]
         curr_len = x0.size(1)
         aligned_len = (curr_len // block_size) * block_size
@@ -1552,6 +1741,10 @@ def generate_diffar_cached(model, prompt: torch.Tensor, tokenizer, args) -> torc
             context_rope_positions=context_rope_positions,
             clean_len=clean_len,
             clean_context_len=clean_context_len,
+            block_size=block_size,
+            persistent_clean_kv=dec_clean_kv_state,
+            current_clean_tokens=clean[:, :block_start] if dec_clean_kv_state is not None else None,
+            window_origin_tok=window_origin_tok,
         )
 
         block_tokens = []
@@ -1596,6 +1789,15 @@ def generate_diffar_cached(model, prompt: torch.Tensor, tokenizer, args) -> torc
                 valid_vocab_size = _infer_valid_vocab_size(args, tokenizer, step_logits.size(-1))
             token = _sample_token_synced(step_logits, generator, args, valid_vocab_size)
             block_tokens.append(token)
+            emitted_new_tokens += 1
+            hit_eos = (
+                stop_eos_id is not None
+                and batch_size == 1
+                and int(token[0, 0].item()) == stop_eos_id
+            )
+            if emitted_new_tokens >= max_new_tokens or hit_eos:
+                stop_now = True
+                break
             noisy[:, position] = token.squeeze(1)
             if args.diffar_decoder_conditioning == "prefix+cl":
                 _append_prefix_token_to_decoder_cache(
@@ -1606,7 +1808,10 @@ def generate_diffar_cached(model, prompt: torch.Tensor, tokenizer, args) -> torc
                     base_rope=base_rope,
                 )
 
-        out = torch.cat([out, torch.cat(block_tokens, dim=1)], dim=1)
+        if block_tokens:
+            out = torch.cat([out, torch.cat(block_tokens, dim=1)], dim=1)
+        if stop_now:
+            break
 
     return out[:, : prompt.size(1) + max_new_tokens]
 
@@ -2053,6 +2258,38 @@ def _encode_noisy_block_block_refresh(
     return hidden_states
 
 
+def _init_block_refresh_per_block_buffers(
+    dec_clean_cache: dict,
+    *,
+    num_layers: int,
+    block_size: int,
+    keep_prefix_lists: bool,
+) -> list[dict]:
+    """Initialize per-block SDPA [B, H_kv, clean_len + 2*S, D] KV buffers once per block."""
+    clean_len = int(dec_clean_cache["clean_len"])
+    cap = clean_len + 2 * int(block_size)
+    layer_caches = []
+    for layer_idx in range(num_layers):
+        clean_key = dec_clean_cache["keys"][layer_idx]
+        clean_value = dec_clean_cache["values"][layer_idx]
+        entry = {
+            "prefix_keys": [],
+            "prefix_values": [],
+            "noisy_keys": [],
+            "noisy_values": [],
+            "clean_len": clean_len,
+            "buf_capacity": cap,
+            "buf_len": 0,
+            "k_buf": None,
+            "v_buf": None,
+            "keep_prefix_lists": keep_prefix_lists,
+        }
+        if clean_key is not None and clean_key.size(0) > 0:
+            _append_sbhd_to_bhsd_buffer(entry, clean_key, clean_value, min_capacity=cap)
+        layer_caches.append(entry)
+    return layer_caches
+
+
 def _decode_one_block_refresh_token_cached(
     model,
     hidden_states: torch.Tensor,
@@ -2062,9 +2299,7 @@ def _decode_one_block_refresh_token_cached(
     dec_clean_cache: dict,
     base_rope: torch.Tensor | None,
 ) -> torch.Tensor:
-    """One noisy-stream decoder step with per-layer fused KV
-    [prefix tokens | clean-stream cache | noisy stream].  Every cached entry is
-    visible to the query, so no attention mask is needed."""
+    """One noisy-stream decoder step using pre-allocated contiguous [B, H_kv, cap, D] SDPA buffers."""
     for layer_idx, (layer, cache) in enumerate(zip(model.decoder.layers, layer_caches)):
         normed_decoder = apply_module(layer.input_layernorm)(hidden_states)
         if isinstance(normed_decoder, tuple):
@@ -2082,19 +2317,32 @@ def _decode_one_block_refresh_token_cached(
             query = _apply_rope(model, query, position_rope)
             noisy_key = _apply_rope(model, noisy_key, position_rope)
 
-        cache["noisy_keys"].append(noisy_key)
-        cache["noisy_values"].append(noisy_value)
-        clean_key = dec_clean_cache["keys"][layer_idx]
-        clean_value = dec_clean_cache["values"][layer_idx]
-        # The clean-stream cache is empty only for the very first block
-        # (block_start == 0); every later block prefills at least one block.
-        key_parts = [k for k in [*cache["prefix_keys"], clean_key, *cache["noisy_keys"]] if k is not None]
-        value_parts = [
-            v for v in [*cache["prefix_values"], clean_value, *cache["noisy_values"]] if v is not None
-        ]
-        key = torch.cat(key_parts, dim=0)
-        value = torch.cat(value_parts, dim=0)
-        context_layer = _dense_attention_from_megatron_mask(query, key, value, None)
+        if "buf_capacity" in cache:
+            _append_sbhd_to_bhsd_buffer(
+                cache,
+                noisy_key,
+                noisy_value,
+                min_capacity=int(cache["buf_capacity"]),
+            )
+            context_layer = _sdpa_from_bhsd_cache(
+                query,
+                cache["k_buf"],
+                cache["v_buf"],
+                int(cache["buf_len"]),
+                attn_bias=None,
+            )
+        else:
+            cache["noisy_keys"].append(noisy_key)
+            cache["noisy_values"].append(noisy_value)
+            clean_key = dec_clean_cache["keys"][layer_idx]
+            clean_value = dec_clean_cache["values"][layer_idx]
+            key_parts = [k for k in [*cache["prefix_keys"], clean_key, *cache["noisy_keys"]] if k is not None]
+            value_parts = [
+                v for v in [*cache["prefix_values"], clean_value, *cache["noisy_values"]] if v is not None
+            ]
+            key = torch.cat(key_parts, dim=0)
+            value = torch.cat(value_parts, dim=0)
+            context_layer = _dense_attention_from_megatron_mask(query, key, value, None)
         attention_output_with_bias = attention.linear_proj(context_layer)
 
         with layer.bias_dropout_add_exec_handler():
@@ -2150,8 +2398,11 @@ def generate_block_refresh_cached(model, prompt: torch.Tensor, tokenizer, args) 
     generator = torch.Generator(device=device)
     generator.manual_seed(int(args.seed))
 
+    stop_eos_id = _resolve_stop_eos_token_id(tokenizer, args)
     out = prompt
     valid_vocab_size = None
+    emitted_new_tokens = 0
+    stop_now = False
     encoder_cache = _init_diffar_encoder_cache(model)
     dec_clean_cache = _init_block_refresh_decoder_clean_cache(model)
 
@@ -2184,16 +2435,18 @@ def generate_block_refresh_cached(model, prompt: torch.Tensor, tokenizer, args) 
             block_start=block_start,
         )
 
-        # 3) per-block decoder caches: prefix-token KV and noisy-stream KV.
+        # 3) per-block decoder caches: pre-allocated [B, H_kv, clean_len + 2*S, D] SDPA buffers.
         base_rope = (
             model._rope(block_start + block_size)
             if model.position_embedding_type == "rope"
             else None
         )
-        layer_caches = [
-            {"prefix_keys": [], "prefix_values": [], "noisy_keys": [], "noisy_values": []}
-            for _ in range(len(model.decoder.layers))
-        ]
+        layer_caches = _init_block_refresh_per_block_buffers(
+            dec_clean_cache,
+            num_layers=len(model.decoder.layers),
+            block_size=block_size,
+            keep_prefix_lists=False,
+        )
 
         block_tokens = []
         for offset in range(block_size):
@@ -2219,6 +2472,15 @@ def generate_block_refresh_cached(model, prompt: torch.Tensor, tokenizer, args) 
                     )
                 token = _sample_token_synced(step_logits, generator, args, valid_vocab_size)
                 block_tokens.append(token)
+                emitted_new_tokens += 1
+                hit_eos = (
+                    stop_eos_id is not None
+                    and batch_size == 1
+                    and int(token[0, 0].item()) == stop_eos_id
+                )
+                if emitted_new_tokens >= max_new_tokens or hit_eos:
+                    stop_now = True
+                    break
 
             _append_prefix_token_to_decoder_cache(
                 model,
@@ -2228,7 +2490,10 @@ def generate_block_refresh_cached(model, prompt: torch.Tensor, tokenizer, args) 
                 base_rope=base_rope,
             )
 
-        out = torch.cat([out, torch.cat(block_tokens, dim=1)], dim=1)
+        if block_tokens:
+            out = torch.cat([out, torch.cat(block_tokens, dim=1)], dim=1)
+        if stop_now:
+            break
 
     return out[:, : prompt.size(1) + max_new_tokens]
 
@@ -2302,8 +2567,25 @@ def _rebuild_noisy_kv_stride(
                 attention_output_with_bias, residual, layer.hidden_dropout
             )
         hidden_states = layer._forward_mlp(hidden_states)
-        cache["noisy_keys"] = [key]
-        cache["noisy_values"] = [value]
+        if "buf_capacity" in cache:
+            clen = int(cache["clean_len"])
+            k_buf = cache["k_buf"]
+            v_buf = cache["v_buf"]
+            if k_buf is None:
+                _, bsz, n_heads, head_dim = key.shape
+                cap = int(cache["buf_capacity"])
+                k_buf = torch.empty((bsz, n_heads, cap, head_dim), dtype=key.dtype, device=key.device)
+                v_buf = torch.empty_like(k_buf)
+                cache["k_buf"] = k_buf
+                cache["v_buf"] = v_buf
+            k_buf[:, :, clen : clen + n, :].copy_(prefix_key.permute(1, 2, 0, 3))
+            v_buf[:, :, clen : clen + n, :].copy_(prefix_value.permute(1, 2, 0, 3))
+            k_buf[:, :, clen + n : clen + 2 * n, :].copy_(key.permute(1, 2, 0, 3))
+            v_buf[:, :, clen + n : clen + 2 * n, :].copy_(value.permute(1, 2, 0, 3))
+            cache["buf_len"] = clen + 2 * n
+        else:
+            cache["noisy_keys"] = [key]
+            cache["noisy_values"] = [value]
 
 
 @torch.inference_mode()
@@ -2350,8 +2632,10 @@ def generate_stride(model, prompt: torch.Tensor, tokenizer, args) -> torch.Tenso
     generator = torch.Generator(device=device)
     generator.manual_seed(int(args.seed))
 
+    stop_eos_id = _resolve_stop_eos_token_id(tokenizer, args)
     out = prompt
     valid_vocab_size = None
+    stop_now = False
     encoder_cache = _init_diffar_encoder_cache(model)
     dec_clean_cache = _init_block_refresh_decoder_clean_cache(model)
     emitted = 0  # generated tokens since the prompt end (residual prompt tokens do not count)
@@ -2378,12 +2662,14 @@ def generate_stride(model, prompt: torch.Tensor, tokenizer, args) -> torch.Tenso
         stats["encoder_passes"] += 1
         stats["blocks"] += 1
 
-        # 3) per-block decoder caches: prefix-token KV and noisy-stream KV (stock).
+        # 3) per-block decoder caches: pre-allocated SDPA buffers (keep_prefix_lists=True for stride rebuilds).
         base_rope = model._rope(block_start + block_size) if model.position_embedding_type == "rope" else None
-        layer_caches = [
-            {"prefix_keys": [], "prefix_values": [], "noisy_keys": [], "noisy_values": []}
-            for _ in range(len(model.decoder.layers))
-        ]
+        layer_caches = _init_block_refresh_per_block_buffers(
+            dec_clean_cache,
+            num_layers=len(model.decoder.layers),
+            block_size=block_size,
+            keep_prefix_lists=True,
+        )
 
         block_tokens = []
         for offset in range(block_size):
@@ -2437,12 +2723,23 @@ def generate_stride(model, prompt: torch.Tensor, tokenizer, args) -> torch.Tenso
                 token = _sample_token_synced(step_logits, generator, args, valid_vocab_size)
                 block_tokens.append(token)
                 emitted += 1
+                hit_eos = (
+                    stop_eos_id is not None
+                    and batch_size == 1
+                    and int(token[0, 0].item()) == stop_eos_id
+                )
+                if emitted >= max_new_tokens or hit_eos:
+                    stop_now = True
+                    break
 
             _append_prefix_token_to_decoder_cache(
                 model, layer_caches, token, position=position, base_rope=base_rope
             )
 
-        out = torch.cat([out, torch.cat(block_tokens, dim=1)], dim=1)
+        if block_tokens:
+            out = torch.cat([out, torch.cat(block_tokens, dim=1)], dim=1)
+        if stop_now:
+            break
 
     if not _PRINTED:
         _PRINTED = True

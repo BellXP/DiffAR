@@ -1324,6 +1324,10 @@ def main() -> None:
         bootstrap_iters=args.lm_eval_bootstrap_iters,
         log_samples=args.lm_eval_log_samples,
         verbosity=args.lm_eval_verbosity,
+        confirm_run_unsafe_code=(
+            os.environ.get("HF_ALLOW_CODE_EVAL") == "1"
+            or os.environ.get("LM_EVAL_CONFIRM_RUN_UNSAFE_CODE") == "1"
+        ),
     )
 
     if torch.distributed.get_rank() == 0 and results is not None:

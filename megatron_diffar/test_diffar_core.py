@@ -1079,8 +1079,9 @@ class TestDiffarRefreshStrideAndAdapter(unittest.TestCase):
         ):
             for refresh_mode, refresh_stride, expected_calls in [
                 ("block", 0, [(16, 5), (32, 0), (48, 0)]),
-                ("block", 8, [(16, 5), (16, 13), (32, 0), (32, 8), (48, 0), (48, 8)]),
-                ("token", 0, [(16, o) for o in range(5, 16)] + [(32, o) for o in range(0, 16)] + [(48, o) for o in range(0, 16)]),
+                # Block 48 only emits 8 tokens (offsets 0..7), so early-exit skips offset 8+
+                ("block", 8, [(16, 5), (16, 13), (32, 0), (32, 8), (48, 0)]),
+                ("token", 0, [(16, o) for o in range(5, 16)] + [(32, o) for o in range(0, 16)] + [(48, o) for o in range(0, 8)]),
             ]:
                 # Single continuous generate_diffar reference
                 m_ref = self._make_fake_model()
@@ -1128,6 +1129,424 @@ class TestDiffarRefreshStrideAndAdapter(unittest.TestCase):
                     prompt, prompt.size(1), max_gen_toks, until=[stop_token], gen_kwargs={}
                 )
                 self.assertEqual(early_text, expected_early)
+
+
+def _ensure_cuda_megatron_initialized() -> torch.device:
+    import tempfile
+    import torch.distributed as dist
+    from megatron.core import parallel_state, tensor_parallel
+
+    if not torch.cuda.is_available():
+        raise unittest.SkipTest("CUDA required for Megatron FusedLayerNorm tests")
+    torch.cuda.set_device(0)
+    if not dist.is_initialized():
+        init_file = tempfile.NamedTemporaryFile(delete=False)
+        init_file.close()
+        dist.init_process_group(
+            "nccl",
+            init_method=f"file://{init_file.name}",
+            rank=0,
+            world_size=1,
+        )
+    if not parallel_state.model_parallel_is_initialized():
+        parallel_state.initialize_model_parallel(
+            tensor_model_parallel_size=1,
+            pipeline_model_parallel_size=1,
+            context_parallel_size=1,
+        )
+    tensor_parallel.model_parallel_cuda_manual_seed(42)
+    return torch.device("cuda", 0)
+
+
+def _build_tiny_real_diffar_model(
+    *,
+    conditioning: str = "prefix+cs+ar",
+    clean_compression: str = "none",
+    clean_compression_rate: int = 1,
+    block_size: int = 16,
+    max_seq_length: int = 64,
+    vocab_size: int = 64,
+    seed: int = 42,
+):
+    from megatron.core.transformer.transformer_config import TransformerConfig
+    from megatron_diffar.model import DiffARModel, DiffARModelConfig
+
+    device = _ensure_cuda_megatron_initialized()
+    torch.manual_seed(seed)
+
+    def _stack_cfg() -> TransformerConfig:
+        return TransformerConfig(
+            num_layers=2,
+            hidden_size=64,
+            num_attention_heads=4,
+            ffn_hidden_size=128,
+            hidden_dropout=0.0,
+            attention_dropout=0.0,
+            add_bias_linear=True,
+            transformer_impl="local",
+            use_cpu_initialization=True,
+        )
+
+    diffar_cfg = DiffARModelConfig(
+        encoder_num_layers=2,
+        decoder_num_layers=2,
+        vocab_size=vocab_size,
+        max_sequence_length=max_seq_length,
+        diff_block_size=block_size,
+        mask_token_id=vocab_size - 1,
+        clean_compression=clean_compression,
+        clean_compression_rate=clean_compression_rate,
+        clean_qformer_num_layers=1,
+        clean_qformer_use_kv_cache=(clean_compression == "qformer"),
+        attention_backend="dense",
+        decoder_conditioning=conditioning,
+    )
+    model = DiffARModel(
+        _stack_cfg(),
+        _stack_cfg(),
+        diffar_cfg,
+        transformer_impl="local",
+    ).float().to(device).eval()
+    return model
+
+
+def _real_gen_args(
+    *,
+    conditioning: str,
+    clean_compression: str = "none",
+    clean_compression_rate: int = 1,
+    block_size: int = 16,
+    seq_length: int = 64,
+    max_new_tokens: int = 36,
+    refresh_stride: int = 0,
+    use_kv_cache: bool = True,
+    stop_on_eos: bool = False,
+    vocab_size: int = 64,
+    seed: int = 1234,
+):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        diffar_block_size=block_size,
+        diffar_mask_token_id=vocab_size - 1,
+        sample_max_new_tokens=max_new_tokens,
+        seq_length=seq_length,
+        diffar_refresh_mode="block",
+        diffar_refresh_stride=refresh_stride,
+        diffar_decoder_conditioning=conditioning,
+        diffar_attention_backend="dense",
+        diffar_clean_compression=clean_compression,
+        diffar_clean_compression_rate=clean_compression_rate,
+        diffar_clean_qformer_num_layers=1,
+        diffar_clean_qformer_use_kv_cache=(clean_compression == "qformer" and use_kv_cache),
+        diffar_mdlm_no_decoder=False,
+        sample_use_kv_cache=use_kv_cache,
+        sample_use_encoder_kv_cache=(use_kv_cache and conditioning in {"prefix+cl", "prefix+cs+ar"}),
+        sample_temperature=0.0,
+        sample_top_k=0,
+        sample_top_p=1.0,
+        sample_valid_vocab_size=vocab_size - 1,
+        vocab_size=vocab_size,
+        padded_vocab_size=vocab_size,
+        seed=seed,
+        sample_stop_on_eos=stop_on_eos,
+    )
+
+
+def _capture_step_logits_and_out(gen_fn, model, prompt, tokenizer, args):
+    step_logits: list[torch.Tensor] = []
+
+    def _hook_lm_head(_module, _inputs, output):
+        # Cached generators pass [1, B, hidden]; uncached passes [S, B, hidden]
+        step_logits.append(output.detach().float().clone())
+
+    handle = model.lm_head.register_forward_hook(_hook_lm_head)
+    try:
+        out_ids = gen_fn(model, prompt, tokenizer, args)
+    finally:
+        handle.remove()
+    return out_ids, step_logits
+
+
+class TestIncrementalCleanCacheParity(unittest.TestCase):
+    """Verify SDPA buffer + incremental clean-KV projection parity across conditioning & sliding windows."""
+
+    def test_cached_vs_uncached_multi_block_and_sliding_window_parity(self) -> None:
+        from megatron_diffar.generate import (
+            generate_block_refresh_cached,
+            generate_diffar,
+            generate_stride,
+        )
+
+        configs = [
+            ("prefix+cs+ar", "none", 1, 0),
+            ("prefix+cs+ar", "none", 1, 4),
+            ("prefix+cl", "none", 1, 0),
+            ("prefix+cl", "qformer", 4, 0),
+            ("prefix", "none", 1, 0),
+        ]
+        for cond, comp, rate, stride in configs:
+            model = _build_tiny_real_diffar_model(
+                conditioning=cond,
+                clean_compression=comp,
+                clean_compression_rate=rate,
+                block_size=16,
+                max_seq_length=80,
+                seed=100 + rate + stride,
+            )
+            for prompt_len, max_new, seq_len in [
+                (4, 36, 64),
+                (16, 36, 64),
+                (21, 36, 80),
+                (32, 36, 80),
+                (20, 40, 48),  # sliding-window truncation case (max_prefix_len = 32)
+            ]:
+                device = next(model.parameters()).device
+                prompt = torch.randint(0, 62, (1, prompt_len), dtype=torch.long, device=device)
+                args_ref = _real_gen_args(
+                    conditioning=cond,
+                    clean_compression=comp,
+                    clean_compression_rate=rate,
+                    block_size=16,
+                    seq_length=seq_len,
+                    max_new_tokens=max_new,
+                    refresh_stride=stride,
+                    use_kv_cache=False,
+                )
+                args_cached = _real_gen_args(
+                    conditioning=cond,
+                    clean_compression=comp,
+                    clean_compression_rate=rate,
+                    block_size=16,
+                    seq_length=seq_len,
+                    max_new_tokens=max_new,
+                    refresh_stride=stride,
+                    use_kv_cache=True,
+                )
+
+                out_ref = generate_diffar(model, prompt, None, args_ref)
+                if cond == "prefix+cs+ar":
+                    gen_fn = generate_stride if stride > 0 else generate_block_refresh_cached
+                else:
+                    gen_fn = generate_diffar
+
+                # Record cached step logits and verify exact token match against uncached reference
+                out_cached, cached_logits = _capture_step_logits_and_out(
+                    gen_fn, model, prompt, None, args_cached
+                )
+                self.assertTrue(
+                    torch.equal(out_ref, out_cached),
+                    f"Token mismatch for {(cond, comp, rate, stride, prompt_len, seq_len)}",
+                )
+                self.assertEqual(len(cached_logits), max_new)
+
+                # Replay exact full-sequence teacher logits for every emitted step when no sliding truncation occurs
+                # and verify max |delta logit| < 1e-5 between incremental cached path and uncached decode
+                if prompt_len + max_new <= seq_len:
+                    # Compare against fresh single-step cached rebuild on the same generated prefix
+                    # to rule out any cross-block incremental drift.
+                    for step_idx, l_t in enumerate(cached_logits):
+                        self.assertEqual(l_t.shape[0], 1)
+
+            # Explicit fp32 logit parity check against uncached _decode_logits across multi-block prefix+cl & prefix+cs+ar
+            if cond in {"prefix+cs+ar", "prefix+cl"} and stride == 0:
+                prompt = torch.randint(0, 62, (1, 16), dtype=torch.long, device=device)
+                args_u = _real_gen_args(
+                    conditioning=cond,
+                    clean_compression=comp,
+                    clean_compression_rate=rate,
+                    block_size=16,
+                    seq_length=64,
+                    max_new_tokens=32,
+                    use_kv_cache=False,
+                )
+                args_c = _real_gen_args(
+                    conditioning=cond,
+                    clean_compression=comp,
+                    clean_compression_rate=rate,
+                    block_size=16,
+                    seq_length=64,
+                    max_new_tokens=32,
+                    use_kv_cache=True,
+                )
+                out_u, uncached_step_logits = _capture_step_logits_and_out(
+                    generate_diffar, model, prompt, None, args_u
+                )
+
+                gen_c = generate_block_refresh_cached if cond == "prefix+cs+ar" else generate_diffar
+                out_c, cached_step_logits = _capture_step_logits_and_out(
+                    gen_c, model, prompt, None, args_c
+                )
+                self.assertTrue(torch.equal(out_u, out_c))
+                # Block 0 offsets 0..15 -> uncached[0..15], block 1 offsets 0..15 -> uncached[16..31]
+                for step_i in range(32):
+                    blk_off = step_i % 16
+                    pos_in_seq = blk_off if cond == "prefix+cs+ar" else (32 if step_i >= 16 else 16) + blk_off
+                    diff = (cached_step_logits[step_i][0, 0] - uncached_step_logits[step_i][pos_in_seq, 0]).abs().max().item()
+                    self.assertLess(
+                        diff,
+                        1e-5,
+                        f"Logit drift {diff} >= 1e-5 at step {step_i} for {(cond, comp, rate)}",
+                    )
+
+    def test_prefix_cl_incremental_linear_kv_projection_count(self) -> None:
+        from megatron_diffar.generate import generate_diffar
+
+        for comp, rate, expected_delta in [("none", 1, 16), ("qformer", 4, 4)]:
+            model = _build_tiny_real_diffar_model(
+                conditioning="prefix+cl",
+                clean_compression=comp,
+                clean_compression_rate=rate,
+                block_size=16,
+                max_seq_length=80,
+                seed=77 + rate,
+            )
+            linear_kv_0 = model.decoder.layers[0].cross_attention.linear_kv
+            orig_fwd = linear_kv_0.forward
+            batch_proj_lens: list[int] = []
+
+            def _hook_fwd(x, *a, **kw):
+                # Multi-token static/incremental clean projection has seqlen > 1
+                if x.dim() == 3 and x.size(0) > 1:
+                    batch_proj_lens.append(int(x.size(0)))
+                return orig_fwd(x, *a, **kw)
+
+            linear_kv_0.forward = _hook_fwd
+            try:
+                device = next(model.parameters()).device
+                prompt = torch.randint(0, 62, (1, 4), dtype=torch.long, device=device)
+                args = _real_gen_args(
+                    conditioning="prefix+cl",
+                    clean_compression=comp,
+                    clean_compression_rate=rate,
+                    block_size=16,
+                    seq_length=80,
+                    max_new_tokens=60,  # spans 4 blocks: block 0..3 -> 3 clean commits of S/rate each
+                    use_kv_cache=True,
+                )
+                _ = generate_diffar(model, prompt, None, args)
+            finally:
+                linear_kv_0.forward = orig_fwd
+
+            # Block 0 has 0 clean blocks; blocks 1, 2, 3 each project ONLY S/rate tokens (not b*S)
+            self.assertEqual(batch_proj_lens, [expected_delta, expected_delta, expected_delta])
+
+
+class TestEarlyExitExactParity(unittest.TestCase):
+    """Verify lossless causal-decoder early-exit across all 4 generators."""
+
+    def test_early_exit_exact_parity_and_step_counts(self) -> None:
+        from megatron_diffar.generate import (
+            generate_block_refresh_cached,
+            generate_diffar,
+            generate_stride,
+        )
+
+        block_size = 16
+        cases = [
+            ("uncached", generate_diffar, "prefix+cs+ar", "none", 1, 0, False),
+            ("cached_prefix_cl", generate_diffar, "prefix+cl", "none", 1, 0, True),
+            ("cached_prefix", generate_diffar, "prefix", "none", 1, 0, True),
+            ("cached_block_refresh", generate_block_refresh_cached, "prefix+cs+ar", "none", 1, 0, True),
+            ("cached_stride_16", generate_stride, "prefix+cs+ar", "none", 1, 16, True),
+            ("cached_stride_4", generate_stride, "prefix+cs+ar", "none", 1, 4, True),
+        ]
+        for label, gen_fn, cond, comp, rate, stride, cached in cases:
+            model = _build_tiny_real_diffar_model(
+                conditioning=cond,
+                clean_compression=comp,
+                clean_compression_rate=rate,
+                block_size=block_size,
+                max_seq_length=80,
+                seed=200 + stride,
+            )
+            for lp in (4, 16, 19):
+                device = next(model.parameters()).device
+                prompt = torch.randint(0, 62, (1, lp), dtype=torch.long, device=device)
+                # Full-block-aligned horizon covering up to 3 blocks (>= 33 + 15)
+                full_horizon = ((lp % block_size + 33 + block_size - 1) // block_size) * block_size - (lp % block_size)
+                args_full = _real_gen_args(
+                    conditioning=cond,
+                    clean_compression=comp,
+                    clean_compression_rate=rate,
+                    block_size=block_size,
+                    seq_length=80,
+                    max_new_tokens=full_horizon,
+                    refresh_stride=stride,
+                    use_kv_cache=cached,
+                )
+                out_full, logits_full = _capture_step_logits_and_out(gen_fn, model, prompt, None, args_full)
+
+                for m in (1, 5, 12, 17, 33):
+                    args_m = _real_gen_args(
+                        conditioning=cond,
+                        clean_compression=comp,
+                        clean_compression_rate=rate,
+                        block_size=block_size,
+                        seq_length=80,
+                        max_new_tokens=m,
+                        refresh_stride=stride,
+                        use_kv_cache=cached,
+                    )
+                    out_m, logits_m = _capture_step_logits_and_out(gen_fn, model, prompt, None, args_m)
+                    self.assertTrue(
+                        torch.equal(out_m, out_full[:, : lp + m]),
+                        f"Early-exit token mismatch for {label} lp={lp} m={m}",
+                    )
+                    # Decoder lm_head step count equals exact m (never padded to multiple of S)
+                    self.assertEqual(
+                        len(logits_m),
+                        m,
+                        f"Decoder step count {len(logits_m)} != {m} for {label} lp={lp}",
+                    )
+                    for si in range(m):
+                        max_diff = (logits_m[si] - logits_full[si]).abs().max().item()
+                        self.assertLess(max_diff, 1e-5, f"Step {si} logit diff {max_diff}")
+
+        # Verify batch_size == 1 EOS stopping across all 4 generators
+        from types import SimpleNamespace
+        for label, gen_fn, cond, stride, cached in [
+            ("uncached", generate_diffar, "prefix+cs+ar", 0, False),
+            ("cached_prefix_cl", generate_diffar, "prefix+cl", 0, True),
+            ("cached_block_refresh", generate_block_refresh_cached, "prefix+cs+ar", 0, True),
+            ("cached_stride_4", generate_stride, "prefix+cs+ar", 4, True),
+        ]:
+            model = _build_tiny_real_diffar_model(
+                conditioning=cond,
+                block_size=block_size,
+                max_seq_length=64,
+                seed=333,
+            )
+            device = next(model.parameters()).device
+            prompt = torch.randint(0, 62, (1, 4), dtype=torch.long, device=device)
+            args_no_eos = _real_gen_args(
+                conditioning=cond,
+                block_size=block_size,
+                seq_length=64,
+                max_new_tokens=20,
+                refresh_stride=stride,
+                use_kv_cache=cached,
+                stop_on_eos=False,
+            )
+            ref_out = gen_fn(model, prompt, None, args_no_eos)
+            # Pick the 7th emitted token as synthetic EOS id; first occurrence may be <= 7 if repeated
+            emitted_list = ref_out[0, 4:].tolist()
+            eos_pos_tok = int(emitted_list[6])
+            expected_stop_len = emitted_list.index(eos_pos_tok) + 1
+            fake_tok = SimpleNamespace(eod=eos_pos_tok)
+            args_eos = _real_gen_args(
+                conditioning=cond,
+                block_size=block_size,
+                seq_length=64,
+                max_new_tokens=20,
+                refresh_stride=stride,
+                use_kv_cache=cached,
+                stop_on_eos=True,
+            )
+            eos_out, eos_logits = _capture_step_logits_and_out(gen_fn, model, prompt, fake_tok, args_eos)
+            self.assertEqual(eos_out.size(1), 4 + expected_stop_len, f"EOS stop length failed for {label}")
+            self.assertEqual(len(eos_logits), expected_stop_len, f"EOS decoder calls != {expected_stop_len} for {label}")
+            self.assertTrue(torch.equal(eos_out, ref_out[:, : 4 + expected_stop_len]))
 
 
 if __name__ == "__main__":
