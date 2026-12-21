@@ -22,6 +22,7 @@ likelihood tasks and GSM8K; midtraining increases the lead and brings MMLU to pa
 | `scripts/` | Launchers and benchmarks, grouped by purpose (table below) |
 | `tools/evaluation_diffar/` | Unified evaluation entry (`run_eval.sh`): in-process lm-eval tasks plus generation-server tasks (GSM8K, MBPP, TriviaQA, generative MMLU) and result summaries |
 | `tools/export_safetensors.py` | CPU export of a `torch_dist` checkpoint to the released safetensors layout |
+| `tools/parallel_ceiling_probe.py` | Standalone PyTorch/HuggingFace probe (zero Megatron dependency) measuring the irreducible parallel-decoding total correlation floor (Proposition 1) |
 | `third_party/` | Vendored Megatron-LM and Muon optimizer package (`third_party/README.md` lists the commits, local changes and licenses) |
 
 Every launcher reads its paths from environment variables (`PROJECT_ROOT`, data, checkpoint, tokenizer
