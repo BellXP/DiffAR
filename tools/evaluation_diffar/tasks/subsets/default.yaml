@@ -1,0 +1,16 @@
+name: default
+tasks:
+  - task: hellaswag
+    batch_size: 16
+  - task: piqa
+    batch_size: 16
+  - task: winogrande
+    batch_size: 16
+  - task: arc_easy
+    batch_size: 16
+  - task: openbookqa
+    batch_size: 16
+  - task: arc_challenge
+    batch_size: 16
+  - task: mmlu
+    batch_size: 16

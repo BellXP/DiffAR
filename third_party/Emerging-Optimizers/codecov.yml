@@ -1,0 +1,10 @@
+comment:
+  layout: "condensed_header, condensed_files, condensed_footer"
+  require_changes: false
+coverage:
+  status:
+    project: false
+    patch: false
+
+fixes:
+  - "/workspace/::"

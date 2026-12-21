@@ -1,0 +1,10 @@
+name: generation
+tasks:
+  - task: gsm8k
+    batch_size: 8
+  - task: mbpp
+    batch_size: 8
+  - task: triviaqa
+    batch_size: 8
+  - task: mmlu_generative
+    batch_size: 8

@@ -1,0 +1,85 @@
+tasks:
+  hellaswag:
+    display_name: HellaSwag
+    runner: diffar_inprocess
+    request_type: loglikelihood
+    num_fewshot: 10
+    metric: acc_norm,none
+  piqa:
+    display_name: PIQA
+    runner: diffar_inprocess
+    request_type: loglikelihood
+    num_fewshot: 0
+    metric: acc_norm,none
+  winogrande:
+    display_name: WinoGrande
+    runner: diffar_inprocess
+    request_type: loglikelihood
+    num_fewshot: 0
+    metric: acc,none
+  arc_easy:
+    display_name: ARC-Easy
+    runner: diffar_inprocess
+    request_type: loglikelihood
+    num_fewshot: 0
+    metric: acc_norm,none
+  openbookqa:
+    display_name: OpenBookQA
+    runner: diffar_inprocess
+    request_type: loglikelihood
+    num_fewshot: 0
+    metric: acc_norm,none
+  arc_challenge:
+    display_name: ARC-Challenge
+    runner: diffar_inprocess
+    request_type: loglikelihood
+    num_fewshot: 0
+    metric: acc_norm,none
+  mmlu:
+    display_name: MMLU
+    runner: diffar_inprocess
+    request_type: loglikelihood
+    num_fewshot: 5
+    metric: acc,none
+  lambada_openai:
+    display_name: LAMBADA
+    runner: diffar_inprocess
+    request_type: loglikelihood
+    num_fewshot: 0
+    metric: acc,none
+  gsm8k:
+    display_name: GSM8K
+    runner: diffar_server
+    request_type: generate
+    num_fewshot: 8
+    metric: exact_match,flexible-extract
+    gen_kwargs:
+      max_gen_toks: 256
+      until: ["Question:", "</s>", "<|im_end|>"]
+  mbpp:
+    display_name: MBPP
+    runner: diffar_server
+    request_type: generate
+    num_fewshot: 3
+    metric: pass_at_1,none
+    gen_kwargs:
+      max_gen_toks: 256
+      until: ["[DONE]"]
+  triviaqa:
+    display_name: TriviaQA
+    runner: diffar_server
+    request_type: generate
+    num_fewshot: 5
+    metric: exact_match,remove_whitespace
+    gen_kwargs:
+      max_gen_toks: 32
+      until: ["\n", ".", ","]
+  mmlu_generative:
+    display_name: MMLU (generative)
+    runner: diffar_server
+    request_type: generate
+    num_fewshot: 5
+    metric: exact_match,get_response
+    gen_kwargs:
+      max_gen_toks: 8
+      until: ["</s>", "\n"]
