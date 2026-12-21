@@ -10,7 +10,7 @@ the 1B DiffAR model matches GPT-1B on a six-task likelihood average (51.74 vs 51
 refresh (53.48 vs 51.79). At 16B under token refresh it leads on all six
 likelihood tasks and GSM8K; midtraining increases the lead and brings MMLU to parity.
 
-- Paper: arXiv: TBD
+- Paper: [arXiv:2612.30417](https://arxiv.org/abs/2612.30417)
 - Code: <https://github.com/BellXP/DiffAR>
 - Checkpoints: <https://huggingface.co/BellXP/DiffAR>
 
@@ -330,6 +330,18 @@ is in `megatron_diffar/README.md`.
 | `--diffar-mask-token-id 32000` | extra vocabulary slot for the `[MASK]` token (LLaMA vocabulary 32000 + 1) |
 | run directories `diffar_1b_e9d10_s128_<conditioning>[_w2c1n]`, `diffar_16b_dolma3_muon_1200b[_midtrain]`, `gpt_1b_fineweb100b`, `mdlm_1b_fineweb100b` | run names used by the launchers and the sidecars' `source` field (`e9d10` = 9 encoder / 10 decoder layers, `s128` = block size 128, `w2c1n` = clean:noisy loss weights 2:1) |
 | tokenizer `huggyllama/llama-7b` | LLaMA-1 tokenizer snapshot `4782ad278652c7c71b72204d462d6d01eaaf7549` |
+
+## Citation
+
+```bibtex
+@article{xu2026diffar,
+  title={DiffAR: Intra-Block Autoregressive Decoding for Efficient Diffusion Language Models},
+  author={Xu, Peng and Zhang, Jingwei and Sun, Jiacheng},
+  journal={arXiv preprint arXiv:2612.30417},
+  year={2026},
+  url={https://arxiv.org/abs/2612.30417}
+}
+```
 
 ## License
 
