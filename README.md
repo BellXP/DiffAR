@@ -11,38 +11,38 @@
   <img src="assets/fig_paradigm.png" alt="DiffAR Paradigm Overview" width="100%">
 </p>
 
-**DiffAR** separates parallel masked-block encoding from exact sequential emission inside an autoregressive (AR) architecture. An $E$-layer bidirectional masked-diffusion **encoder** represents each block in one pass, while a $D$-layer strictly causal **decoder** emits tokens left to right under a dual-stream objective pairing denoising ($\mathcal{L}_n$) with clean next-token supervision ($\mathcal{L}_c$, $w_c{:}w_n = 2{:}1$). One checkpoint spans a test-time speed–quality continuum via its encoder refresh stride $k \in \{1, \dots, S\}$:
+**DiffAR** separates parallel masked-block encoding from exact sequential emission inside an autoregressive (AR) architecture. An `E`-layer bidirectional masked-diffusion **encoder** represents each block in one pass, while a `D`-layer strictly causal **decoder** emits tokens left to right under a dual-stream objective pairing denoising (`L_n`) with clean next-token supervision (`L_c`, `w_c : w_n = 2 : 1`). One checkpoint spans a test-time speed–quality continuum via its encoder refresh stride `k ∈ {1, ..., S}`:
 
-- **1B (9/10 dense, $S{=}128$, 100B FineWeb-Edu)**: Block refresh ($k{=}128$) matches parameter- and token-matched GPT-1B on the six-task 0-shot average (**51.74** vs. **51.79**) while decoding **1.97× faster** (`81.78` vs. `41.51` tok/s at $B{=}1$, sustaining **1.84×–1.97×** at $B \in \{8, 16\}$). Token refresh ($k{=}1$) on the same weights surpasses GPT-1B across all 6 tasks (**53.48**, **+1.69**).
-- **16B (13/14 MLA+MoE, $S{=}64$, 1.2T Dolma3 + 83.9B Dolmino)**: Leads equal-token AR-16B across all six likelihood tasks (**+1.42** pretraining, **+2.66** midtraining) and GSM8K (**+5.53** / **+5.08**), closes MMLU to parity (**−0.04**), and brings block refresh ($k{=}64$) to six-task parity with AR-16B (**68.51** vs. **68.52**).
+- **1B (9/10 dense, `S=128`, 100B FineWeb-Edu)**: Block refresh (`k=128`) matches parameter- and token-matched GPT-1B on the six-task 0-shot average (**51.74** vs. **51.79**) while decoding **1.97× faster** (`81.78` vs. `41.51` tok/s at `B=1`, sustaining **1.84×–1.97×** at `B ∈ {8, 16}`). Token refresh (`k=1`) on the same weights surpasses GPT-1B across all 6 tasks (**53.48**, **+1.69**).
+- **16B (13/14 MLA+MoE, `S=64`, 1.2T Dolma3 + 83.9B Dolmino)**: Leads equal-token AR-16B across all six likelihood tasks (**+1.42** pretraining, **+2.66** midtraining) and GSM8K (**+5.53** / **+5.08**), closes MMLU to parity (**−0.04**), and brings block refresh (`k=64`) to six-task parity with AR-16B (**68.51** vs. **68.52**).
 
 ---
 
 ## Headline Results (`v1.0`, [arXiv:2612.30417](https://arxiv.org/abs/2612.30417))
 
-### 1B Speed–Quality Continuum (100B FineWeb-Edu, 9/10 split, $S{=}128$)
+### 1B Speed–Quality Continuum (100B FineWeb-Edu, 9/10 split, `S=128`)
 
-| Mode | Six-Task 0-Shot Avg. | $B{=}1$ tok/s | Speedup ($B{=}1$) | Speedup ($B{=}8$) | Speedup ($B{=}16$) |
+| Mode | Six-Task 0-Shot Avg. | `B=1` tok/s | Speedup (`B=1`) | Speedup (`B=8`) | Speedup (`B=16`) |
 |---|---:|---:|---:|---:|---:|
 | GPT-1B (AR baseline, 19L) | 51.79 | 41.51 | 1.00× | 1.00× | 1.00× |
-| DiffAR Block Refresh ($k{=}128$) | 51.74 | **81.78** | **1.97×** | **1.97×** | **1.84×** |
-| DiffAR Stride Refresh ($k{=}8$) | 52.50 | 71.00* | 1.71×* | 1.72× | 1.62× |
-| DiffAR Token Refresh ($k{=}1$) | **53.48** | 43.31* | 1.05×* | 0.40× | 0.20× |
+| DiffAR Block Refresh (`k=128`) | 51.74 | **81.78** | **1.97×** | **1.97×** | **1.84×** |
+| DiffAR Stride Refresh (`k=8`) | 52.50 | 71.00* | 1.71×* | 1.72× | 1.62× |
+| DiffAR Token Refresh (`k=1`) | **53.48** | 43.31* | 1.05×* | 0.40× | 0.20× |
 
-*Idle-GPU greedy decoding, 4-token prompt, 2,048 generated tokens, KV-cached except uncached $k{=}1$. `*` Measured on the 4-GPU stride suite (GPT-1B 41.43 tok/s; $k{=}128$ 84.34 tok/s, 2.04×).*
+*Idle-GPU greedy decoding, 4-token prompt, 2,048 generated tokens, KV-cached except uncached `k=1`. `*` Measured on the 4-GPU stride suite (GPT-1B 41.43 tok/s; `k=128` 84.34 tok/s, 2.04×).*
 
-### 16B Equal-Token Comparison (13/14 MLA+MoE, $S{=}64$)
+### 16B Equal-Token Comparison (13/14 MLA+MoE, `S=64`)
 
 | Stage (Tokens) | Model / Refresh | Six-Task Avg. | MMLU (0-shot) | GSM8K (8-shot) | MBPP (3-shot) | TriviaQA (5-shot) | MMLU-gen (5-shot) |
 |---|---|---:|---:|---:|---:|---:|---:|
 | Pretrain (1.2T Dolma3) | AR-16B (27L) | 66.62 | **56.66** | 31.24 | 39.00 | 62.54 | **59.65** |
-| Pretrain (1.2T Dolma3) | DiffAR-16B ($k{=}1$) | **68.04** | 54.82 | **36.77** | **43.00** | **62.81** | 57.08 |
+| Pretrain (1.2T Dolma3) | DiffAR-16B (`k=1`) | **68.04** | 54.82 | **36.77** | **43.00** | **62.81** | 57.08 |
 | Midtrain (+83.9B Dolmino) | AR-16B (27L) | 68.52 | **62.18** | 63.76 | 47.80 | **65.50** | **64.34** |
-| Midtrain (+83.9B Dolmino) | DiffAR-16B ($k{=}1$) | **71.18** | 62.14 | **68.84** | **49.40** | 65.03 | 63.65 |
-| Midtrain (+83.9B Dolmino) | DiffAR-16B ($k{=}8$) | 69.19 | 62.14 | 64.29 | 44.20 | 64.65 | 63.67 |
-| Midtrain (+83.9B Dolmino) | DiffAR-16B ($k{=}64$) | 68.51 | 62.14 | 49.20 | 38.60 | 64.65 | 63.67 |
+| Midtrain (+83.9B Dolmino) | DiffAR-16B (`k=1`) | **71.18** | 62.14 | **68.84** | **49.40** | 65.03 | 63.65 |
+| Midtrain (+83.9B Dolmino) | DiffAR-16B (`k=8`) | 69.19 | 62.14 | 64.29 | 44.20 | 64.65 | 63.67 |
+| Midtrain (+83.9B Dolmino) | DiffAR-16B (`k=64`) | 68.51 | 62.14 | 49.20 | 38.60 | 64.65 | 63.67 |
 
-*Likelihood tasks use exact CTF-$k$ scoring (HellaSwag, PIQA, WinoGrande, ARC-Easy, ARC-Challenge, OpenBookQA; 95% CI $\pm 1.5$ pts). Comparisons match training tokens, not FLOPs (see paper §6.1).*
+*Likelihood tasks use exact CTF-`k` scoring (HellaSwag, PIQA, WinoGrande, ARC-Easy, ARC-Challenge, OpenBookQA; 95% CI ±1.5 pts). Comparisons match training tokens, not FLOPs (see paper §6.1).*
 
 ---
 
@@ -56,9 +56,9 @@ DiffAR generates block by block. Within each block, the encoder processes comple
 
 | Protocol | Flags | Behaviour |
 |---|---|---|
-| **Block refresh** (default, $k{=}S$) | `--diffar-refresh-mode block` | One encoder pass per block ($E/S + D$ layer passes/token) with clean-block encoder + intra-block decoder KV caches. |
-| **Stride refresh** ($1 < k < S$) | `--diffar-refresh-stride k` | Refreshes encoder latents every $k$ emitted tokens (`generate_stride` in `megatron_diffar/generate.py`). |
-| **Token refresh** ($k{=}1$) | `--diffar-refresh-mode token` | Re-encodes after every emitted token; exact likelihood via `--diffar-ctf-step 1`. |
+| **Block refresh** (default, `k=S`) | `--diffar-refresh-mode block` | One encoder pass per block (`E/S + D` layer passes/token) with clean-block encoder + intra-block decoder KV caches. |
+| **Stride refresh** (`1 < k < S`) | `--diffar-refresh-stride k` | Refreshes encoder latents every `k` emitted tokens (`generate_stride` in `megatron_diffar/generate.py`). |
+| **Token refresh** (`k=1`) | `--diffar-refresh-mode token` | Re-encodes after every emitted token; exact likelihood via `--diffar-ctf-step 1`. |
 
 ---
 
@@ -68,10 +68,10 @@ All `v1.0` weights are hosted on Hugging Face at [BellXP/DiffAR](https://hugging
 
 | Directory | Model | Split / Block | Step | Training Tokens | Shards |
 |---|---|---|---:|---|---:|
-| `1B-diffar/` | DiffAR-1B (Prefix+CS+AR, 2:1) | 9/10, $S{=}128$ | 47,684 | 100B FineWeb-Edu | 1 (2.05 GB) |
+| `1B-diffar/` | DiffAR-1B (Prefix+CS+AR, 2:1) | 9/10, `S=128` | 47,684 | 100B FineWeb-Edu | 1 (2.05 GB) |
 | `1B-gpt/` | GPT-1B AR baseline | 19L causal | 47,684 | 100B FineWeb-Edu | 1 (2.05 GB) |
-| `16B-diffar-pretrain/` | DiffAR-16B (MLA + MoE, EP=8) | 13/14, $S{=}64$ | 143,052 | 1.2T Dolma3 | 7 (32.16 GB) |
-| `16B-diffar-midtrain/` | DiffAR-16B midtrained | 13/14, $S{=}64$ | 10,000 | +83.9B Dolmino | 7 (32.16 GB) |
+| `16B-diffar-pretrain/` | DiffAR-16B (MLA + MoE, EP=8) | 13/14, `S=64` | 143,052 | 1.2T Dolma3 | 7 (32.16 GB) |
+| `16B-diffar-midtrain/` | DiffAR-16B midtrained | 13/14, `S=64` | 10,000 | +83.9B Dolmino | 7 (32.16 GB) |
 | `16B-ar-pretrain/` | AR-16B baseline | 27L MLA+MoE | 143,052 | 1.2T Dolma3 | 7 (31.63 GB) |
 | `16B-ar-midtrain/` | AR-16B midtrained | 27L MLA+MoE | 10,000 | +83.9B Dolmino | 7 (31.63 GB) |
 
@@ -94,7 +94,7 @@ Each directory uses a Megatron `torch_dist`-style layout (`latest_checkpointed_i
 | `scripts/midtraining_dolmino/` | 16B Dolmino data preparation, AR/DiffAR midtraining launchers, and validation scripts |
 | `scripts/sample/` | Single-/multi-node sampling wrappers for DiffAR and GPT-1B |
 | `scripts/eval/` | In-process `lm-eval` (six likelihood tasks + MMLU) and 16B generation-server evaluation launchers |
-| `scripts/bench/` | Cached/uncached throughput benchmarks, stride-$k$ sweeps, attention backend parity, FP8 benchmarks, and CTF-$k$ corpus NLL (`benchmark_corpus_nll_ctf1.py`) |
+| `scripts/bench/` | Cached/uncached throughput benchmarks, stride-`k` sweeps, attention backend parity, FP8 benchmarks, and CTF-`k` corpus NLL (`benchmark_corpus_nll_ctf1.py`) |
 | `tools/evaluation_diffar/` | Unified evaluation runner (`run_eval.sh`) and generation-server task registry (GSM8K, MBPP, TriviaQA, MMLU-gen) |
 | `tools/parallel_ceiling_probe.py` | Standalone PyTorch/Hugging Face probe (zero Megatron dependency) measuring the Proposition 1 parallel marginal entropy ceiling |
 | `examples/` | End-to-end 1B quickstart script (`examples/quickstart_1b.sh`) |
@@ -191,7 +191,7 @@ TASKS=hellaswag,piqa,winogrande,arc_easy,openbookqa,arc_challenge,mmlu NUM_FEWSH
   bash $REPO/scripts/eval/eval_gpt_1b_fineweb100b_lm_eval.sh
 ```
 
-Set `DIFFAR_CTF_STEP` (`1` for token refresh, `128` for 1B block refresh, `64` for 16B block refresh) to evaluate exact CTF-$k$ log-likelihoods. Use `LM_EVAL_LIMIT=20 TASKS=hellaswag` for a fast smoke check. For 16B generation benchmarks (GSM8K, MBPP, TriviaQA, MMLU-gen), use `tools/evaluation_diffar/run_eval.sh` or `scripts/eval/eval_16b_gen.sh`.
+Set `DIFFAR_CTF_STEP` (`1` for token refresh, `128` for 1B block refresh, `64` for 16B block refresh) to evaluate exact CTF-`k` log-likelihoods. Use `LM_EVAL_LIMIT=20 TASKS=hellaswag` for a fast smoke check. For 16B generation benchmarks (GSM8K, MBPP, TriviaQA, MMLU-gen), use `tools/evaluation_diffar/run_eval.sh` or `scripts/eval/eval_16b_gen.sh`.
 
 ### Pretraining & Data
 
@@ -221,7 +221,7 @@ With `PYTHONPATH=$REPO/third_party/Megatron-LM:$REPO`:
 |---|---|
 | `megatron_diffar` | Core package (`model.py`, `masks.py`, `data.py`, `pretrain_diffar.py`, `generate.py`, `lm_eval_adapter.py`) |
 | `--diffar-decoder-conditioning` | `{tok, tok+cl, prefix, prefix+cl, prefix+cs, prefix+cs+ar}`; `prefix+cs+ar` with 2:1 clean:noisy loss weights is the main configuration |
-| `--diffar-refresh-mode` / `--diffar-ctf-step k` | Encoder refresh protocol (`block` / `token`) and exact CTF-$k$ likelihood stride |
+| `--diffar-refresh-mode` / `--diffar-ctf-step k` | Encoder refresh protocol (`block` / `token`) and exact CTF-`k` likelihood stride |
 | `--diffar-attention-backend` | `{flex, dense, magi}`; `flex` (PyTorch FlexAttention) is the default 1B backend |
 
 ---
