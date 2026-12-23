@@ -206,11 +206,11 @@ def _score_diffar_ctf(model, clean: torch.Tensor, args, device):
         log_probs = F.log_softmax(flat, dim=-1)
         targets = clean[score_mask]
         token_nll = -log_probs.gather(1, targets.unsqueeze(1)).squeeze(1)
-        # Per-row accumulation (a 0-dim .sum() would broadcast the batch total
-        # into every row).
-        nll_sum += token_nll.double()
+        # Per-row scatter-add (for k>1, token_nll has length B*k, not B).
+        row_idx = score_mask.nonzero(as_tuple=False)[:, 0]
+        nll_sum.index_add_(0, row_idx, token_nll.double())
         # record per-position values in reveal order (uniform rows: left to right)
-        row_of = score_mask.nonzero(as_tuple=False)[:, 0].tolist()
+        row_of = row_idx.tolist()
         for row, value in zip(row_of, token_nll.tolist()):
             per_position[row].append(float(value))
         scored_count += int(score_mask.sum().item())
