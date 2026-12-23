@@ -11,9 +11,9 @@
   <img src="assets/fig_paradigm.png" alt="DiffAR Paradigm Overview" width="100%">
 </p>
 
-**DiffAR** separates parallel masked-block encoding from exact sequential emission inside an autoregressive (AR) architecture. An `E`-layer bidirectional masked-diffusion **encoder** represents each block in one pass, while a `D`-layer strictly causal **decoder** emits tokens left to right under a dual-stream objective pairing denoising (`L_n`) with clean next-token supervision (`L_c`, `w_c : w_n = 2 : 1`). One checkpoint spans a test-time speed–quality continuum via its encoder refresh stride `k ∈ {1, ..., S}`:
+**DiffAR** separates parallel masked-block encoding from exact sequential emission inside an autoregressive (AR) architecture. An `E`-layer bidirectional masked-diffusion **encoder** represents each block in one pass, while a `D`-layer strictly causal **decoder** emits tokens left to right under a dual-stream objective pairing denoising (`L_n`) with clean next-token supervision (`L_c`, `w_c : w_n = 2 : 1`). One checkpoint spans a test-time speed–quality continuum over block size `S` via its encoder refresh stride `k ∈ {1, ..., S}`:
 
-- **1B (9/10 dense, `S=128`, 100B FineWeb-Edu)**: Block refresh (`k=128`) matches parameter- and token-matched GPT-1B on the six-task 0-shot average (**51.74** vs. **51.79**) while decoding **1.97× faster** (`81.78` vs. `41.51` tok/s at `B=1`, sustaining **1.84×–1.97×** at `B ∈ {8, 16}`). Token refresh (`k=1`) on the same weights surpasses GPT-1B across all 6 tasks (**53.48**, **+1.69**).
+- **1B (9/10 dense, `S=128`, 100B FineWeb-Edu)**: Block refresh (`k=128`) matches parameter- and token-matched GPT-1B on the six-task 0-shot average (**51.74** vs. **51.79**) while decoding **1.97× faster** (`81.78` vs. `41.51` tok/s at batch size `B=1`, sustaining **1.84×–1.97×** at `B ∈ {8, 16}`). Token refresh (`k=1`) on the same weights surpasses GPT-1B across all 6 tasks (**53.48**, **+1.69**).
 - **16B (13/14 MLA+MoE, `S=64`, 1.2T Dolma3 + 83.9B Dolmino)**: Leads equal-token AR-16B across all six likelihood tasks (**+1.42** pretraining, **+2.66** midtraining) and GSM8K (**+5.53** / **+5.08**), closes MMLU to parity (**−0.04**), and brings block refresh (`k=64`) to six-task parity with AR-16B (**68.51** vs. **68.52**).
 
 ---
@@ -29,7 +29,8 @@
 | DiffAR Stride Refresh (`k=8`) | 52.50 | 71.00* | 1.71×* | 1.72× | 1.62× |
 | DiffAR Token Refresh (`k=1`) | **53.48** | 43.31* | 1.05×* | 0.40× | 0.20× |
 
-*Idle-GPU greedy decoding, 4-token prompt, 2,048 generated tokens, KV-cached except uncached `k=1`. `*` Measured on the 4-GPU stride suite (GPT-1B 41.43 tok/s; `k=128` 84.34 tok/s, 2.04×).*
+- Idle-GPU greedy decoding with a 4-token prompt and 2,048 generated tokens; KV-cached except uncached `k=1`.
+- Entries marked `*` were measured on the 4-GPU stride suite — GPT-1B at 41.43 tok/s and `k=128` at 84.34 tok/s, 2.04×.
 
 ### 16B Equal-Token Comparison (13/14 MLA+MoE, `S=64`)
 
@@ -42,7 +43,7 @@
 | Midtrain (+83.9B Dolmino) | DiffAR-16B (`k=8`) | 69.19 | 62.14 | 64.29 | 44.20 | 64.65 | 63.67 |
 | Midtrain (+83.9B Dolmino) | DiffAR-16B (`k=64`) | 68.51 | 62.14 | 49.20 | 38.60 | 64.65 | 63.67 |
 
-*Likelihood tasks use exact CTF-`k` scoring (HellaSwag, PIQA, WinoGrande, ARC-Easy, ARC-Challenge, OpenBookQA; 95% CI ±1.5 pts). Comparisons match training tokens, not FLOPs (see paper §6.1).*
+*Likelihood tasks use exact coarse-to-fine stride-`k` (`CTF-k`) scoring (HellaSwag, PIQA, WinoGrande, ARC-Easy, ARC-Challenge, OpenBookQA; 95% CI ±1.5 pts). Comparisons match training tokens, not FLOPs (see paper §6.1).*
 
 ---
 
@@ -240,7 +241,7 @@ With `PYTHONPATH=$REPO/third_party/Megatron-LM:$REPO`:
 
 ## License
 
-MIT License; see [LICENSE](LICENSE) (Copyright (c) 2026 DiffAR Authors).
+MIT License; see [LICENSE](LICENSE) — Copyright © 2026 DiffAR Authors.
 
 - **Vendored third-party code** (`third_party/`, notices in `third_party/README.md`): Megatron-LM (BSD-3-Clause), Emerging-Optimizers (Apache-2.0).
 - **Runtime dependencies**: PyTorch / `flash-attn` (BSD-3-Clause), Transformer Engine / MagiAttention / `transformers` / `safetensors` / `huggingface_hub` (Apache-2.0), `lm-eval` (MIT).
