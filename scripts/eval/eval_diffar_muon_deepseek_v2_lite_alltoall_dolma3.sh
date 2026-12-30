@@ -467,8 +467,8 @@ if [[ "${DIFFAR_LIKELIHOOD_STREAM}" != "noisy" && "${DIFFAR_LIKELIHOOD_STREAM}" 
   echo "DIFFAR_LIKELIHOOD_STREAM must be 'noisy' or 'clean'." >&2
   exit 1
 fi
-if [[ "${DIFFAR_LIKELIHOOD_STREAM}" == "clean" && "${DIFFAR_DECODER_CONDITIONING}" != "prefix+cs+ar" ]]; then
-  echo "DIFFAR_LIKELIHOOD_STREAM=clean requires DIFFAR_DECODER_CONDITIONING=prefix+cs+ar." >&2
+if [[ "${DIFFAR_LIKELIHOOD_STREAM}" == "clean" && "${DIFFAR_DECODER_CONDITIONING}" != "prefix+cs+ar" && "${DIFFAR_DECODER_CONDITIONING}" != "fuse+cs+ar" ]]; then
+  echo "DIFFAR_LIKELIHOOD_STREAM=clean requires DIFFAR_DECODER_CONDITIONING in {prefix+cs+ar, fuse+cs+ar}." >&2
   exit 1
 fi
 DIFFAR_REFRESH_MODE="${DIFFAR_REFRESH_MODE:-block}"

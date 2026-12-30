@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "diffar-vllm"
+version = "1.2.0"
+description = "Zero-patch vLLM 0.21.0 serving for DiffAR v1.2 (Qwen3-4B 31/5, S=16, fuse+cs+ar, r=128 Gated-LoRA, Native-TV adaptive refresh)"
+requires-python = ">=3.10"
+dependencies = [
+    "torch",
+    "triton",
+    "safetensors",
+    "numpy",
+    "huggingface_hub",
+]
+
+[project.optional-dependencies]
+vllm = ["vllm==0.21.0"]
+
+[project.scripts]
+diffar-serve = "diffar_vllm.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["diffar_vllm*", "megatron_diffar*"]
+
+[project.entry-points."vllm.general_plugins"]
+diffar = "diffar_vllm.plugin:register"

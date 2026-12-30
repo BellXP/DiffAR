@@ -55,7 +55,8 @@ def _write_index_and_metadata(out: Path, tensors: dict, shard: str) -> None:
                                                                  "common_backend": "torch", "common_backend_version": 1}))
 
 
-def test_reader_round_trip(tmp: Path) -> None:
+def test_reader_round_trip(tmp_path: Path) -> None:
+    tmp = tmp_path
     """SafetensorsReader.read_metadata + DefaultLoadPlanner + _EmptyStateDictLoadPlanner -> identical tensors."""
     torch.manual_seed(0)
     out = tmp / "fake"
@@ -138,7 +139,8 @@ def test_registry() -> None:
     print("ok  strategy registry (safetensors_dist registered, torch_dist unchanged, install idempotent)")
 
 
-def test_common_state_wrapper(tmp: Path) -> None:
+def test_common_state_wrapper(tmp_path: Path) -> None:
+    tmp = tmp_path
     json_dir = tmp / "json"
     json_dir.mkdir()
     (json_dir / hf_checkpoint.DIFFAR_METADATA_FNAME).write_text(json.dumps({
@@ -174,7 +176,8 @@ def test_common_state_wrapper(tmp: Path) -> None:
     print("ok  common state (JSON dir -> rebuilt dict via CommonLoadStrategy; common.pt dir -> original behaviour)")
 
 
-def test_sidecar_format_version(tmp: Path) -> None:
+def test_sidecar_format_version(tmp_path: Path) -> None:
+    tmp = tmp_path
     """A pre-rename sidecar (format_version 1) carries old arg keys; the loader must refuse it with the
     re-download message instead of building a namespace without `diffar_*` keys."""
     old_dir = tmp / "old"
@@ -239,7 +242,8 @@ def _shard_paths(out: Path, iteration: int) -> list[Path]:
     return sorted((out / f"iter_{iteration:07d}").glob("*.safetensors"))
 
 
-def test_exporter(tmp: Path) -> None:
+def test_exporter(tmp_path: Path) -> None:
+    tmp = tmp_path
     exporter = _load_exporter()
     src = tmp / "src"
     src.mkdir()
@@ -345,7 +349,8 @@ def test_exporter(tmp: Path) -> None:
     print(f"ok  exporter on a torch_dist fixture ({len(shards)} shards <= limit, filters non-model keys, deterministic re-export, --limit-keys, --dry-run)")
 
 
-def test_strict_load_path(tmp: Path) -> None:
+def test_strict_load_path(tmp_path: Path) -> None:
+    tmp = tmp_path
     """The reader metadata declares the dropped `*_extra_state` objects, so Megatron's strict load
     (`load_sharded_metadata` -> key-set comparison against the model's sharded_state_dict) passes,
     and `DiffarCommonLoadStrategy.load_sharded_objects` reconstructs their original empty value."""
@@ -406,6 +411,164 @@ def test_strict_load_path(tmp: Path) -> None:
     print("ok  strict load path (dropped _extra_state keys declared by the reader, empty uint8 value reconstructed; BYTE_IO served through the planner)")
 
 
+def test_fuse_cs_ar_round_trip(tmp_path: Path) -> None:
+    """End-to-end tiny fuse+cs+ar model export -> safetensors reload -> 0.0 logit diff."""
+    import torch.nn.functional as F
+    from megatron.core import parallel_state
+    from megatron.core.dist_checkpointing.dict_utils import extract_matching_values
+    from unittest import mock
+    from megatron.core.dist_checkpointing.mapping import ShardedObject
+    from megatron.core.transformer.torch_norm import WrappedTorchNorm
+    from megatron.core.transformer.transformer_config import TransformerConfig
+    import megatron_diffar.model as diffar_model_mod
+    from megatron_diffar.data import build_prev_token_ids_and_null_mask
+    from megatron_diffar.masks import (
+        make_causal_clean_encoder_attention_mask,
+        make_decoder_fuse_cs_ar_attention_mask,
+    )
+    from megatron_diffar.model import DiffARModel, DiffARModelConfig
+
+    import torch.distributed as dist
+
+    if not dist.is_initialized():
+        dist.init_process_group(
+            backend="gloo",
+            store=dist.HashStore(),
+            rank=0,
+            world_size=1,
+        )
+    if not parallel_state.model_parallel_is_initialized():
+        parallel_state.initialize_model_parallel(
+            tensor_model_parallel_size=1,
+            pipeline_model_parallel_size=1,
+        )
+
+    def _build_tiny():
+        cfg_kwargs = dict(
+            num_layers=2,
+            hidden_size=64,
+            ffn_hidden_size=128,
+            num_attention_heads=2,
+            kv_channels=32,
+            attention_dropout=0.0,
+            hidden_dropout=0.0,
+            add_bias_linear=False,
+            normalization="RMSNorm",
+            layernorm_epsilon=1e-6,
+            gated_linear_unit=True,
+            activation_func=F.silu,
+            persist_layer_norm=False,
+            use_cpu_initialization=True,
+        )
+        diffar_cfg = DiffARModelConfig(
+            encoder_num_layers=2,
+            decoder_num_layers=2,
+            vocab_size=64,
+            max_sequence_length=16,
+            diff_block_size=4,
+            mask_token_id=63,
+            position_embedding_type="learned_absolute",
+            share_embeddings_and_output_weights=True,
+            parallel_output=False,
+            attention_backend="dense",
+            decoder_conditioning="fuse+cs+ar",
+            eod_token_id=2,
+        )
+        with mock.patch.object(diffar_model_mod, "LNImpl", WrappedTorchNorm):
+            m = DiffARModel(
+                config=TransformerConfig(**cfg_kwargs),
+                encoder_config=TransformerConfig(**cfg_kwargs),
+                diffar_config=diffar_cfg,
+                transformer_impl="local",
+            )
+        m.eval()
+        return m
+
+    torch.manual_seed(2026)
+    src_model = _build_tiny()
+    src_sharded = src_model.sharded_state_dict()
+    src_dir = tmp_path / "src_fuse"
+    src_dir.mkdir()
+    save_strategy = get_default_strategy(StrategyAction.SAVE_SHARDED, "torch_dist", 1)
+    with (
+        mock.patch("torch.cuda.synchronize", lambda *a, **kw: None),
+        mock.patch("torch.cuda.current_device", return_value=torch.device("cpu")),
+    ):
+        dist_checkpointing.save(src_sharded, str(src_dir), sharded_strategy=save_strategy)
+    torch.save(
+        {
+            "args": argparse.Namespace(
+                num_layers=4,
+                encoder_num_layers=2,
+                decoder_num_layers=2,
+                diffar_decoder_conditioning="fuse+cs+ar",
+                diffar_eod_token_id=2,
+                diffar_fuse_zero_init=False,
+                hidden_size=64,
+            ),
+            "iteration": 47684,
+            "optimizer": {},
+            "opt_param_scheduler": {},
+        },
+        src_dir / "common.pt",
+    )
+
+    exporter = _load_exporter()
+    hf_dir = tmp_path / "hf_fuse"
+    assert exporter.main(["--src", str(src_dir), "--out", str(hf_dir), "--name", "tiny-fuse"]) == 0
+    iter_dir = hf_dir / "iter_0047684"
+
+    strategy = get_default_strategy(StrategyAction.LOAD_SHARDED, SHARDED_BACKEND, 1)
+    ckpt_meta = strategy.load_sharded_metadata(iter_dir)
+    for fuse_key in ("fuse_norm.weight", "fuse_proj.weight", "fuse_null_emb"):
+        assert fuse_key in ckpt_meta, f"missing {fuse_key} in exported metadata"
+
+    dst_model = _build_tiny()
+    with torch.no_grad():
+        for p in dst_model.parameters():
+            p.zero_()
+    dst_sharded = dst_model.sharded_state_dict()
+    loaded_sd = dist_checkpointing.load(dst_sharded, str(iter_dir), sharded_strategy=strategy)
+    common = dist_checkpointing.load_common_state_dict(str(iter_dir))
+    assert common["args"].diffar_decoder_conditioning == "fuse+cs+ar"
+    assert common["args"].diffar_eod_token_id == 2
+    assert common["args"].num_layers == 4
+    # Reconstruct non-tensor _extra_state entries via CommonLoadStrategy just as Megatron does.
+    objs, _ = extract_matching_values(dst_sharded, lambda v: isinstance(v, ShardedObject), True)
+    get_default_strategy(StrategyAction.LOAD_COMMON, "torch", 1).load_sharded_objects(objs, iter_dir)
+
+    # dist_checkpointing.load merges common.pt top-level keys into loaded_sd; strip them before load_state_dict.
+    model_sd = {k: v for k, v in loaded_sd.items() if k not in common}
+    missing, unexpected = dst_model.load_state_dict(model_sd, strict=False)
+    assert not [k for k in missing if not k.endswith("_extra_state")], f"missing={missing}"
+    assert not [k for k in unexpected if not k.endswith("_extra_state")], f"unexpected={unexpected}"
+
+    clean = torch.randint(3, 55, (2, 16), dtype=torch.long)
+    clean[0, 5] = 2
+    noisy = clean.clone()
+    noisy[:, 8:12] = 63
+    enc_m = make_causal_clean_encoder_attention_mask(16, 4)
+    dec_m = make_decoder_fuse_cs_ar_attention_mask(16, 4)
+    prev_ids, prev_null = build_prev_token_ids_and_null_mask(clean, eod_token_id=2)
+    class _CpuBuffer:
+        def get_tensor(self, tensor_shape, dtype, name, mem_alloc_context=None):
+            del name, mem_alloc_context
+            return torch.empty(tensor_shape, dtype=dtype, device="cpu")
+
+    from contextlib import nullcontext
+    from megatron.core import tensor_parallel
+
+    with (
+        mock.patch.object(parallel_state, "get_global_memory_buffer", return_value=_CpuBuffer()),
+        mock.patch.object(tensor_parallel.get_cuda_rng_tracker(), "fork", side_effect=lambda *a, **kw: nullcontext()),
+        torch.no_grad(),
+    ):
+        logits_src = src_model(clean, noisy, None, enc_m, dec_m, prev_input_ids=prev_ids, prev_is_null=prev_null, lm_labels=None)
+        logits_dst = dst_model(clean, noisy, None, enc_m, dec_m, prev_input_ids=prev_ids, prev_is_null=prev_null, lm_labels=None)
+    assert float((logits_src - logits_dst).abs().max().item()) == 0.0
+    print("ok  fuse+cs+ar safetensors round-trip (0 missing/unexpected keys, 0.0 logit diff)")
+
+
 def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="diffar_hf_test_", dir="/tmp"))
     try:
@@ -415,6 +578,7 @@ def main() -> int:
         test_sidecar_format_version(tmp)
         test_exporter(tmp)
         test_strict_load_path(tmp)
+        test_fuse_cs_ar_round_trip(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print("all hf_checkpoint tests passed")

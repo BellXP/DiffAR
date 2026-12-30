@@ -130,6 +130,7 @@ TOP_K=${TOP_K:-10}
 TOP_P=${TOP_P:-1.0}
 SEED=${SEED:-1234}
 DIFFAR_REFRESH_MODE=${DIFFAR_REFRESH_MODE:-block}
+DIFFAR_EOD_TOKEN_ID=${DIFFAR_EOD_TOKEN_ID:-}
 ANNOTATE_BLOCK_BOUNDARIES=${ANNOTATE_BLOCK_BOUNDARIES:-1}
 BLOCK_BOUNDARY_ANNOTATION=${BLOCK_BOUNDARY_ANNOTATION:-"<|diffar_block_boundary|>"}
 PRINT_FULL_TEXT=${PRINT_FULL_TEXT:-0}
@@ -236,6 +237,9 @@ SAMPLE_ARGS=(
   --diffar-refresh-mode "${DIFFAR_REFRESH_MODE}"
   --sample-output-path "${SAMPLE_OUTPUT_PATH}"
 )
+if [[ -n "${DIFFAR_EOD_TOKEN_ID}" ]]; then
+  SAMPLE_ARGS+=(--diffar-eod-token-id "${DIFFAR_EOD_TOKEN_ID}")
+fi
 if [[ -n "${PROMPT_FILE}" ]]; then
   SAMPLE_ARGS+=(--sample-prompt-file "${PROMPT_FILE}")
 fi

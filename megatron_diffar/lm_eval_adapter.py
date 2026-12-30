@@ -61,6 +61,9 @@ from megatron_diffar.masks import (
     make_decoder_clean_stream_flex_attention_mask,
     make_decoder_clean_stream_magi_attention_mask,
     make_decoder_flex_attention_mask,
+    make_decoder_fuse_cs_ar_attention_mask,
+    make_decoder_fuse_cs_ar_flex_attention_mask,
+    make_decoder_fuse_cs_ar_magi_attention_mask,
     make_decoder_magi_attention_mask,
     make_decoder_magi_attention_mask_full,
     make_decoder_prefix_attention_mask,
@@ -76,7 +79,10 @@ from megatron_diffar.masks import (
     make_encoder_flex_attention_mask,
     make_encoder_magi_attention_mask,
 )
-from megatron_diffar.model import build_diffar_model_from_args
+from megatron_diffar.model import (
+    CAUSAL_CLEAN_ENCODER_MODES,
+    build_diffar_model_from_args,
+)
 from megatron_diffar.generate import generate_diffar
 from megatron_diffar.generate_gpt import generate_gpt
 
@@ -150,6 +156,12 @@ def _add_eval_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         action="store_true",
         help="Use DiffAR encoder KV cache for generate_until tasks.",
     )
+    group.add_argument(
+        "--sample-use-cuda-graph",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Capture CUDA graphs for static-shape DiffAR block-refresh/stride generation.",
+    )
 
     diffar = parser.add_argument_group("DiffAR inference")
     diffar.add_argument("--diffar-block-size", type=int, default=64)
@@ -165,9 +177,34 @@ def _add_eval_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
             "prefix+cl",
             "prefix+cs",
             "prefix+cs+ar",
+            "fuse+cs+ar",
         ],
         default="tok",
     )
+    diffar.add_argument("--diffar-eod-token-id", type=int, default=-1)
+    diffar.add_argument("--diffar-fuse-zero-init", action="store_true", default=False)
+    diffar.add_argument("--diffar-no-encoder-final-norm", action="store_true", default=False)
+    diffar.add_argument("--diffar-trainable-mask-embedding", action="store_true", default=False)
+    diffar.add_argument("--diffar-valid-vocab-size", type=int, default=-1)
+    diffar.add_argument("--diffar-gated-lora", action="store_true", default=False)
+    diffar.add_argument("--diffar-lora-rank", type=int, default=64)
+    diffar.add_argument("--diffar-lora-alpha", type=float, default=128.0)
+    diffar.add_argument(
+        "--diffar-lora-clean-stream",
+        choices=["off", "shared"],
+        default="off",
+    )
+    diffar.add_argument("--diffar-init-from-hf", type=str, default=None)
+    diffar.add_argument(
+        "--diffar-load-adapter",
+        type=str,
+        default=None,
+        help=(
+            "Exported DiffAR v1.2 adapter dir (adapter_model.safetensors + adapter_config.json) "
+            "loaded on top of --diffar-init-from-hf; mutually exclusive with --load."
+        ),
+    )
+    diffar.add_argument("--diffar-freeze-base", action="store_true", default=False)
     diffar.add_argument(
         "--diffar-mdlm-no-decoder",
         action="store_true",
@@ -187,7 +224,7 @@ def _add_eval_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     diffar.add_argument("--diffar-clean-qformer-num-layers", type=int, default=1)
     diffar.add_argument(
         "--diffar-corruption-mode",
-        choices=["random_mask", "block_causal", "hybrid"],
+        choices=["random_mask", "block_causal", "full_mask", "bc_full50", "hybrid"],
         default="random_mask",
         help="Accepted for checkpoint/training config compatibility.",
     )
@@ -387,9 +424,9 @@ def _validate_clean_compression_args(args) -> None:
         raise ValueError("--diffar-clean-compression-rate must be positive")
     if mode == "none" and rate != 1:
         raise ValueError("--diffar-clean-compression-rate must be 1 when compression is 'none'")
-    if args.diffar_decoder_conditioning == "prefix+cs+ar" and mode != "none":
+    if args.diffar_decoder_conditioning in CAUSAL_CLEAN_ENCODER_MODES and mode != "none":
         raise ValueError(
-            "--diffar-decoder-conditioning prefix+cs+ar "
+            f"--diffar-decoder-conditioning {args.diffar_decoder_conditioning} "
             "requires --diffar-clean-compression none"
         )
     if mode != "none":
@@ -495,6 +532,7 @@ class MegatronLMEvalModel(TemplateLM):
         self._eot_token_id = getattr(tokenizer, "eod", None)
         if self._eot_token_id is None:
             self._eot_token_id = getattr(tokenizer, "eos_id", None)
+        self._eot_from_tokenizer = self._eot_token_id is not None
         if self._eot_token_id is None:
             self._eot_token_id = 0
         self._eval_block_align_prefix: list[int] | None = None
@@ -583,6 +621,15 @@ class MegatronLMEvalModel(TemplateLM):
         }
         if gen_kwargs.get("do_sample") is False:
             overrides["sample_temperature"] = 0.0
+        if (
+            self.architecture == "diffar"
+            and getattr(self, "_eot_from_tokenizer", False)
+            and self.eot_token_id >= 0
+        ):
+            # EOT is always in `until` (see _normalize_until); stopping on the token mid-block is
+            # equivalent after _trim_until and avoids decoding past the end of the answer.
+            overrides["sample_stop_on_eos"] = True
+            overrides["sample_eos_token_id"] = int(self.eot_token_id)
         return overrides
 
     @staticmethod
@@ -590,7 +637,7 @@ class MegatronLMEvalModel(TemplateLM):
         return any(stop and text.find(stop) >= 0 for stop in until)
 
     def _run_generation(
-        self, prompt: torch.Tensor, prompt_len: int, overrides: dict
+        self, prompt: torch.Tensor, prompt_len: int, overrides: dict, stop_callback=None
     ) -> list[int]:
         old_values = {name: getattr(self.args, name, None) for name in overrides}
         try:
@@ -599,7 +646,9 @@ class MegatronLMEvalModel(TemplateLM):
             if self.architecture == "gpt":
                 output_ids = generate_gpt(self.model, prompt, self.tokenizer, self.args)[0].tolist()
             elif self.architecture == "diffar":
-                output_ids = generate_diffar(self.model, prompt, self.tokenizer, self.args)[0].tolist()
+                output_ids = generate_diffar(
+                    self.model, prompt, self.tokenizer, self.args, stop_callback=stop_callback
+                )[0].tolist()
             else:
                 raise NotImplementedError(f"generate_until is not implemented for {self.architecture}.")
         finally:
@@ -615,6 +664,17 @@ class MegatronLMEvalModel(TemplateLM):
         until: list[str],
         gen_kwargs: dict,
     ) -> str:
+        if getattr(self.args, "sample_use_kv_cache", False):
+            # Single KV-cached pass: stop strings are checked at every block boundary (the same
+            # boundaries as the legacy chunk loop below) without discarding/re-prefilling caches.
+            overrides = self._generation_overrides(gen_kwargs, max_gen_toks)
+
+            def _stop_on_until(new_tokens: torch.Tensor) -> bool:
+                return self._has_stop_sequence(self.tok_decode(new_tokens.tolist()), until)
+
+            output_ids = self._run_generation(prompt, prompt_len, overrides, stop_callback=_stop_on_until)
+            return self._trim_until(self.tok_decode(output_ids[prompt_len:]), until)
+
         block_size = int(self.args.diffar_block_size)
         generated = 0
         current_prompt = prompt
@@ -663,6 +723,9 @@ class MegatronLMEvalModel(TemplateLM):
     def _max_generation_prefix_length(self, max_gen_toks: int) -> int:
         if self.architecture == "diffar":
             block_size = int(self.args.diffar_block_size)
+            if getattr(self.args, "sample_use_kv_cache", False):
+                # Single-pass cached generation must fit prompt + max_gen_toks in seq_length.
+                return max(self.max_length - max(max_gen_toks, block_size), 1)
             return max(self.max_length - block_size, 1)
         if self.architecture == "gpt" and getattr(self.args, "sample_use_kv_cache", False):
             return max(self.max_length - max_gen_toks, 1)
@@ -692,6 +755,8 @@ class MegatronLMEvalModel(TemplateLM):
     def _valid_prediction_vocab_size(self, logits_vocab_size: int) -> int:
         if self.args.sample_valid_vocab_size is not None:
             return min(int(self.args.sample_valid_vocab_size), logits_vocab_size)
+        if int(getattr(self.args, "diffar_valid_vocab_size", -1)) > 0:
+            return min(int(self.args.diffar_valid_vocab_size), logits_vocab_size)
         if int(self.args.diffar_mask_token_id) > 0:
             return min(int(self.args.diffar_mask_token_id), logits_vocab_size)
         if getattr(self.args, "vocab_size", None) is not None:
@@ -827,34 +892,50 @@ class MegatronLMEvalModel(TemplateLM):
         block_size: int,
         batch_size: int,
     ):
+        cond = self.args.diffar_decoder_conditioning
         if self.args.diffar_attention_backend == "magi":
             encoder_mask = make_causal_clean_encoder_magi_attention_mask(
                 padded_len, block_size, batch_size, device=self.device
             )
-            decoder_mask = make_decoder_causal_clean_stream_magi_attention_mask(
-                padded_len, block_size, batch_size, device=self.device
-            )
+            if cond == "fuse+cs+ar":
+                decoder_mask = make_decoder_fuse_cs_ar_magi_attention_mask(
+                    padded_len, block_size, batch_size, device=self.device
+                )
+            else:
+                decoder_mask = make_decoder_causal_clean_stream_magi_attention_mask(
+                    padded_len, block_size, batch_size, device=self.device
+                )
         elif self.args.diffar_attention_backend == "flex":
             encoder_mask = make_causal_clean_encoder_flex_attention_mask(
                 padded_len, block_size, batch_size, device=self.device
             )
-            decoder_mask = make_decoder_causal_clean_stream_flex_attention_mask(
-                padded_len, block_size, batch_size, device=self.device
-            )
+            if cond == "fuse+cs+ar":
+                decoder_mask = make_decoder_fuse_cs_ar_flex_attention_mask(
+                    padded_len, block_size, batch_size, device=self.device
+                )
+            else:
+                decoder_mask = make_decoder_causal_clean_stream_flex_attention_mask(
+                    padded_len, block_size, batch_size, device=self.device
+                )
         else:
             encoder_mask = make_causal_clean_encoder_attention_mask(
                 padded_len, block_size, device=self.device
             )
-            decoder_mask = make_decoder_causal_clean_stream_attention_mask(
-                padded_len, block_size, device=self.device
-            )
+            if cond == "fuse+cs+ar":
+                decoder_mask = make_decoder_fuse_cs_ar_attention_mask(
+                    padded_len, block_size, device=self.device
+                )
+            else:
+                decoder_mask = make_decoder_causal_clean_stream_attention_mask(
+                    padded_len, block_size, device=self.device
+                )
         return encoder_mask, decoder_mask
 
     def _score_diffar_clean_stream_chunk(self, chunk) -> list[tuple[float, bool]]:
-        if self.args.diffar_decoder_conditioning != "prefix+cs+ar":
+        if self.args.diffar_decoder_conditioning not in CAUSAL_CLEAN_ENCODER_MODES:
             raise ValueError(
-                "--diffar-likelihood-stream clean requires "
-                "--diffar-decoder-conditioning prefix+cs+ar"
+                "--diffar-likelihood-stream clean requires --diffar-decoder-conditioning in "
+                f"{sorted(CAUSAL_CLEAN_ENCODER_MODES)}"
             )
 
         block_size = int(self.args.diffar_block_size)
@@ -967,7 +1048,7 @@ class MegatronLMEvalModel(TemplateLM):
 
         decoder_input = self._shift_right_per_block(clean, block_size, mask_token_id)
         if self.args.diffar_attention_backend == "magi":
-            if self.args.diffar_decoder_conditioning == "prefix+cs+ar":
+            if self.args.diffar_decoder_conditioning in CAUSAL_CLEAN_ENCODER_MODES:
                 encoder_mask = make_causal_clean_encoder_magi_attention_mask(
                     padded_len, block_size, len(sequences), device=self.device
                 )
@@ -1012,6 +1093,13 @@ class MegatronLMEvalModel(TemplateLM):
                     len(sequences),
                     device=self.device,
                 )
+            elif self.args.diffar_decoder_conditioning == "fuse+cs+ar":
+                decoder_mask = make_decoder_fuse_cs_ar_magi_attention_mask(
+                    padded_len,
+                    block_size,
+                    len(sequences),
+                    device=self.device,
+                )
             elif self.args.diffar_decoder_conditioning == "tok+cl":
                 decoder_mask = make_decoder_tf_full_cross_magi_attention_mask(
                     padded_len,
@@ -1025,7 +1113,7 @@ class MegatronLMEvalModel(TemplateLM):
                     padded_len, block_size, len(sequences), device=self.device
                 )
         elif self.args.diffar_attention_backend == "flex":
-            if self.args.diffar_decoder_conditioning == "prefix+cs+ar":
+            if self.args.diffar_decoder_conditioning in CAUSAL_CLEAN_ENCODER_MODES:
                 encoder_mask = make_causal_clean_encoder_flex_attention_mask(
                     padded_len, block_size, len(sequences), device=self.device
                 )
@@ -1070,6 +1158,13 @@ class MegatronLMEvalModel(TemplateLM):
                     len(sequences),
                     device=self.device,
                 )
+            elif self.args.diffar_decoder_conditioning == "fuse+cs+ar":
+                decoder_mask = make_decoder_fuse_cs_ar_flex_attention_mask(
+                    padded_len,
+                    block_size,
+                    len(sequences),
+                    device=self.device,
+                )
             elif self.args.diffar_decoder_conditioning == "tok+cl":
                 decoder_mask = make_decoder_tf_full_cross_flex_attention_mask(
                     padded_len,
@@ -1083,7 +1178,7 @@ class MegatronLMEvalModel(TemplateLM):
                     padded_len, block_size, len(sequences), device=self.device
                 )
         else:
-            if self.args.diffar_decoder_conditioning == "prefix+cs+ar":
+            if self.args.diffar_decoder_conditioning in CAUSAL_CLEAN_ENCODER_MODES:
                 encoder_mask = make_causal_clean_encoder_attention_mask(
                     padded_len, block_size, device=self.device
                 )
@@ -1118,6 +1213,12 @@ class MegatronLMEvalModel(TemplateLM):
                 )
             elif self.args.diffar_decoder_conditioning == "prefix+cs+ar":
                 decoder_mask = make_decoder_causal_clean_stream_attention_mask(
+                    padded_len,
+                    block_size,
+                    device=self.device,
+                )
+            elif self.args.diffar_decoder_conditioning == "fuse+cs+ar":
+                decoder_mask = make_decoder_fuse_cs_ar_attention_mask(
                     padded_len,
                     block_size,
                     device=self.device,
@@ -1225,13 +1326,26 @@ class MegatronLMEvalModel(TemplateLM):
 
 def _build_model(architecture: str):
     # Eval never runs backward/wgrad accumulation; keep fusion off even if loaded via checkpoint args.
-    get_args().gradient_accumulation_fusion = False
+    args = get_args()
+    args.gradient_accumulation_fusion = False
     if architecture == "gpt":
         provider = partial(gpt_model_provider, gpt_builder)
     else:
         provider = _diffar_model_provider
     model = get_model(provider, ModelType.encoder_or_decoder, wrap_with_ddp=False)
-    load_checkpoint(model, optimizer=None, opt_param_scheduler=None, strict=True)
+    adapter_dir = getattr(args, "diffar_load_adapter", None) if architecture != "gpt" else None
+    if adapter_dir and getattr(args, "load", None):
+        raise ValueError("--load and --diffar-load-adapter are mutually exclusive")
+    if adapter_dir and not getattr(args, "diffar_init_from_hf", None):
+        raise ValueError("--diffar-load-adapter requires --diffar-init-from-hf (the frozen base)")
+    if getattr(args, "load", None):
+        load_checkpoint(model, optimizer=None, opt_param_scheduler=None, strict=True)
+    elif architecture != "gpt" and getattr(args, "diffar_init_from_hf", None):
+        from megatron_diffar.hf_qwen3_bridge import load_hf_qwen3_into_diffar, load_v12_adapter_into_diffar
+
+        load_hf_qwen3_into_diffar(unwrap_model(model)[0], args.diffar_init_from_hf)
+        if adapter_dir:
+            load_v12_adapter_into_diffar(unwrap_model(model)[0], adapter_dir, args=args)
     for module in model:
         module.eval()
     return model
@@ -1255,16 +1369,19 @@ def main() -> None:
     if (
         args.eval_architecture == "diffar"
         and args.diffar_likelihood_stream == "clean"
-        and args.diffar_decoder_conditioning != "prefix+cs+ar"
+        and args.diffar_decoder_conditioning not in CAUSAL_CLEAN_ENCODER_MODES
     ):
         raise ValueError(
-            "--diffar-likelihood-stream clean requires "
-            "--diffar-decoder-conditioning prefix+cs+ar"
+            "--diffar-likelihood-stream clean requires --diffar-decoder-conditioning in "
+            f"{sorted(CAUSAL_CLEAN_ENCODER_MODES)}"
         )
     if args.eval_architecture == "diffar":
         encoder_layers = int(args.encoder_num_layers or args.num_layers)
         decoder_layers = int(args.decoder_num_layers or args.num_layers)
-        args.num_layers = encoder_layers + decoder_layers
+        if os.environ.get("DIFFAR_EVAL_KEEP_BASE_NUM_LAYERS") == "1":
+            args.num_layers = encoder_layers
+        else:
+            args.num_layers = encoder_layers + decoder_layers
     dp_world_size = parallel_state.get_data_parallel_world_size()
     tp_world_size = parallel_state.get_tensor_model_parallel_world_size()
     data_parallel_eval = dp_world_size > 1
@@ -1273,6 +1390,9 @@ def main() -> None:
     if data_parallel_eval:
         print_rank_0(f"Using lm-eval data parallelism across {dp_world_size} model replicas.")
     tokenizer = build_tokenizer(args)
+    if int(getattr(args, "diffar_eod_token_id", -1)) == -1:
+        eod = getattr(tokenizer, "eod", None)
+        args.diffar_eod_token_id = int(eod) if eod is not None else -2
     if int(args.diffar_eval_block_align_tokens) > 0:
         align = int(args.diffar_eval_block_align_tokens)
         block_size = int(args.diffar_block_size)

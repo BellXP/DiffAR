@@ -1,11 +1,10 @@
 #!/usr/bin/env python
-"""Speed benchmark for the block-refresh KV-cached sampler of the Prefix+CS+AR
-(``prefix+cs+ar``) DiffAR checkpoint.
+"""Speed benchmark for the block-refresh KV-cached sampler of DiffAR checkpoints
+supporting causal clean-stream block refresh (``prefix+cs+ar`` and ``fuse+cs+ar``).
 
-The sampler is ``megatron_diffar.generate.generate_block_refresh_cached`` (the stock
-``generate_diffar_cached`` does not support ``prefix+cs+ar``); the protocol is the one of
-``benchmark_diffar_generation_speed.py`` (2048-token generation, 4-token prompt, KV cache on
-both sides, single GPU).
+The sampler is ``megatron_diffar.generate.generate_block_refresh_cached``;
+the protocol mirrors ``benchmark_diffar_generation_speed.py`` (2048-token
+generation, 4-token prompt, KV cache on both sides, single GPU).
 
 Cached layout (mirrors the uncached generate_diffar semantics exactly):
 
@@ -35,6 +34,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import statistics
 import time
 from pathlib import Path
@@ -48,6 +48,7 @@ from megatron.training.initialize import initialize_megatron
 
 from megatron_diffar.generate import (
     BLOCK_REFRESH_CONDITIONING,
+    BLOCK_REFRESH_CONDITIONINGS,
     _build_model,
     _encode,
     _fallback_prompt_token,
@@ -55,6 +56,7 @@ from megatron_diffar.generate import (
     generate_block_refresh_cached,
     generate_diffar,
 )
+from megatron_diffar.model import FUSE_CONDITIONING_MODES
 from benchmark_diffar_generation_speed import (
     _add_benchmark_args,
     _cuda_memory_snapshot,
@@ -186,7 +188,7 @@ def _run_validation(model, tokenizer, args, device) -> dict:
 
     exact_matches = sum(1 for check in checks if check["exact_match"])
     return {
-        "conditioning": BLOCK_REFRESH_CONDITIONING,
+        "conditioning": args.diffar_decoder_conditioning,
         "generation": "greedy (temperature 0, top-k 0, top-p 1)",
         "new_tokens_per_prompt": int(args.validation_new_tokens),
         "prompt_lengths": prompt_lengths,
@@ -199,8 +201,22 @@ def _estimate_block_refresh_kv_cache_usage(args, *, batch_size: int, generated_t
     block_size = int(args.diffar_block_size)
     max_prefix_len = max(0, int(args.seq_length) - block_size)
     clean_cache_len = min(max_prefix_len, generated_tokens)
-    # Decoder fused KV per layer: block prefix tokens + clean-stream cache + block noisy stream.
-    decoder_context_len = block_size + clean_cache_len + block_size
+    if args.diffar_decoder_conditioning in FUSE_CONDITIONING_MODES:
+        # Decoder live KV per layer: 2-stream [clean-stream cache | block noisy stream].
+        decoder_context_len = clean_cache_len + block_size
+        estimate_note = (
+            "Shape estimate for live cache tensors (decoder: 2-stream Fuse "
+            "clean-stream KV + block noisy KV per layer; encoder: clean-stream "
+            "KV); CUDA peak deltas below are measured."
+        )
+    else:
+        # Decoder fused KV per layer: block prefix tokens + clean-stream cache + block noisy stream.
+        decoder_context_len = block_size + clean_cache_len + block_size
+        estimate_note = (
+            "Shape estimate for live cache tensors (decoder: block prefix tokens "
+            "+ clean-stream KV + block noisy KV per layer; encoder: clean-stream "
+            "KV); CUDA peak deltas below are measured."
+        )
     decoder_bytes = _estimate_attention_kv_cache_bytes(
         args,
         num_layers=int(args.decoder_num_layers),
@@ -218,11 +234,7 @@ def _estimate_block_refresh_kv_cache_usage(args, *, batch_size: int, generated_t
         "estimated_encoder_kv_cache_bytes_per_rank": encoder_bytes,
         "estimated_qformer_kv_cache_bytes_per_rank": 0,
         "estimated_total_kv_cache_bytes_per_rank": decoder_bytes + encoder_bytes,
-        "estimate_note": (
-            "Shape estimate for live cache tensors (decoder: block prefix tokens "
-            "+ clean-stream KV + block noisy KV per layer; encoder: clean-stream "
-            "KV); CUDA peak deltas below are measured."
-        ),
+        "estimate_note": estimate_note,
     }
 
 
@@ -236,10 +248,17 @@ def main() -> None:
         raise ValueError("DiffAR benchmark expects pipeline model parallel size 1.")
     if args.context_parallel_size > 1:
         raise ValueError("DiffAR benchmark expects context parallel size 1.")
-    if args.diffar_decoder_conditioning != BLOCK_REFRESH_CONDITIONING:
+    if args.diffar_decoder_conditioning not in BLOCK_REFRESH_CONDITIONINGS:
         raise ValueError(
-            f"This benchmark requires --diffar-decoder-conditioning {BLOCK_REFRESH_CONDITIONING}."
+            "This benchmark requires --diffar-decoder-conditioning in "
+            f"{sorted(BLOCK_REFRESH_CONDITIONINGS)}, got {args.diffar_decoder_conditioning!r}."
         )
+    if getattr(args, "diffar_clean_compression", "none") != "none":
+        raise ValueError(
+            "DiffAR block-refresh cached benchmark requires --diffar-clean-compression none."
+        )
+    if bool(getattr(args, "multi_latent_attention", False)):
+        raise ValueError("DiffAR block-refresh cached benchmark does not support MLA yet.")
 
     torch.manual_seed(int(args.seed))
     torch.cuda.manual_seed(int(args.seed))
@@ -248,7 +267,22 @@ def main() -> None:
     if args.sample_use_encoder_kv_cache and not args.sample_use_kv_cache:
         raise ValueError("--benchmark-use-encoder-kv-cache requires --benchmark-use-kv-cache")
 
+    encoder_layers = int(args.encoder_num_layers or args.num_layers)
+    decoder_layers = (
+        int(args.decoder_num_layers)
+        if args.decoder_num_layers is not None
+        else int(args.num_layers)
+    )
+    keep_base = os.environ.get("DIFFAR_EVAL_KEEP_BASE_NUM_LAYERS")
+    if keep_base == "1":
+        args.num_layers = encoder_layers
+    elif keep_base == "0" or args.diffar_decoder_conditioning in FUSE_CONDITIONING_MODES:
+        args.num_layers = encoder_layers + decoder_layers
+
     tokenizer = build_tokenizer(args)
+    if int(getattr(args, "diffar_eod_token_id", -1)) == -1:
+        eod = getattr(tokenizer, "eod", None)
+        args.diffar_eod_token_id = int(eod) if eod is not None else -2
     model = _build_model()
     device = torch.device("cuda", torch.cuda.current_device())
 
@@ -270,17 +304,25 @@ def main() -> None:
     results = []
     validation_summary = None
     if validation_report is not None:
-        validation_summary = {
-            key: value for key, value in validation_report.items() if key != "prompts"
-        }
-        validation_summary["prompts"] = [
-            {
-                k: v
-                for k, v in check.items()
-                if k not in ("cached_ids", "uncached_ids", "prompt_ids")
+        prompt_key = (
+            "prompts"
+            if "prompts" in validation_report
+            else ("checks" if "checks" in validation_report else None)
+        )
+        if prompt_key is not None:
+            validation_summary = {
+                key: value for key, value in validation_report.items() if key != prompt_key
             }
-            for check in validation_report["prompts"]
-        ]
+            validation_summary[prompt_key] = [
+                {
+                    k: v
+                    for k, v in check.items()
+                    if k not in ("cached_ids", "uncached_ids", "prompt_ids")
+                }
+                for check in validation_report[prompt_key]
+            ]
+        else:
+            validation_summary = dict(validation_report)
     payload = {
         "label": args.benchmark_label,
         "architecture": "diffar",

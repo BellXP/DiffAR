@@ -349,6 +349,21 @@ class OptimizerParamScheduler:
             self.min_lr, state_dict['min_lr'], 'minimum learning rate'
         )
 
+        # When overriding the checkpoint scheduler, optimizer.load_state_dict has already
+        # restored the checkpoint's param_group['max_lr'] / ['min_lr'], which take precedence
+        # over self.max_lr / self.min_lr inside get_lr(). Sync them here so the override
+        # actually takes effect (preserving lr_mult / min_lr_mult if present).
+        if self.override_opt_param_scheduler and self.optimizer is not None:
+            for param_group in self.optimizer.param_groups:
+                if param_group.get('is_decoupled_lr', False):
+                    continue
+                lr_mult = param_group.get('lr_mult', 1.0)
+                min_lr_mult = param_group.get('min_lr_mult', lr_mult)
+                if 'max_lr' in param_group:
+                    param_group['max_lr'] = self.max_lr * lr_mult
+                if 'min_lr' in param_group:
+                    param_group['min_lr'] = self.min_lr * min_lr_mult
+
         if 'warmup_iter' in state_dict:
             lr_warmup_steps_ = state_dict['warmup_iter']
         elif 'warmup_steps' in state_dict:

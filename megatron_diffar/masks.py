@@ -1903,3 +1903,207 @@ def make_decoder_magi_attention_mask_full(
     )
 
 
+# ---------------------------------------------------------------------------
+# 2-stream residual Fuse (`fuse+cs+ar`) decoder masks:
+# Q=[clean|U_n], KV=[clean|U_n]
+# ---------------------------------------------------------------------------
+
+
+def make_decoder_fuse_cs_ar_allowed_mask(
+    seq_len: int,
+    block_size: int,
+    *,
+    clean_seq_len: int | None = None,
+    noisy_position_offset: int = 0,
+    device=None,
+) -> torch.Tensor:
+    """Return the fuse+cs+ar 2-stream decoder mask for Q=[clean|U_n], KV=[clean|U_n].
+
+    Rules (True = attend):
+      - clean -> clean: token-causal (q_clean_pos >= clean_pos)
+      - clean -> U_n:   disallowed
+      - U_n   -> clean: strictly earlier blocks (q_noisy_block > clean_block)
+      - U_n   -> U_n:   intra-block causal (q_noisy_block == noisy_block & q_noisy_pos >= noisy_pos)
+    """
+    if clean_seq_len is None:
+        clean_seq_len = seq_len
+    _validate_clean_stream_mask_args(
+        seq_len,
+        block_size,
+        1,
+        clean_seq_len,
+        noisy_position_offset,
+    )
+
+    clean_len = clean_seq_len
+    total_len = clean_len + seq_len
+    q_idx = torch.arange(total_len, device=device).unsqueeze(1)
+    kv_idx = torch.arange(total_len, device=device).unsqueeze(0)
+
+    q_is_clean = q_idx < clean_len
+    kv_is_clean = kv_idx < clean_len
+
+    q_clean_pos = q_idx
+    q_noisy_pos = q_idx - clean_len + noisy_position_offset
+    q_noisy_block = q_noisy_pos // block_size
+
+    kv_clean_pos = kv_idx
+    kv_clean_block = kv_clean_pos // block_size
+    kv_noisy_pos = kv_idx - clean_len + noisy_position_offset
+    kv_noisy_block = kv_noisy_pos // block_size
+
+    clean_to_clean = q_is_clean & kv_is_clean & (q_clean_pos >= kv_clean_pos)
+    noisy_to_clean = (~q_is_clean) & kv_is_clean & (q_noisy_block > kv_clean_block)
+    noisy_to_noisy = (
+        (~q_is_clean)
+        & (~kv_is_clean)
+        & (q_noisy_block == kv_noisy_block)
+        & (q_noisy_pos >= kv_noisy_pos)
+    )
+    return clean_to_clean | noisy_to_clean | noisy_to_noisy
+
+
+def make_decoder_fuse_cs_ar_attention_mask(
+    seq_len: int,
+    block_size: int,
+    *,
+    clean_seq_len: int | None = None,
+    noisy_position_offset: int = 0,
+    device=None,
+) -> torch.Tensor:
+    return allowed_to_megatron_mask(
+        make_decoder_fuse_cs_ar_allowed_mask(
+            seq_len,
+            block_size,
+            clean_seq_len=clean_seq_len,
+            noisy_position_offset=noisy_position_offset,
+            device=device,
+        )
+    )
+
+
+def make_decoder_fuse_cs_ar_flex_attention_mask(
+    seq_len: int,
+    block_size: int,
+    batch_size: int,
+    *,
+    clean_seq_len: int | None = None,
+    noisy_position_offset: int = 0,
+    device=None,
+) -> FlexAttentionMask:
+    if clean_seq_len is None:
+        clean_seq_len = seq_len
+    _validate_clean_stream_mask_args(
+        seq_len,
+        block_size,
+        1,
+        clean_seq_len,
+        noisy_position_offset,
+    )
+    clean_len = clean_seq_len
+    total_len = clean_len + seq_len
+
+    def mask_mod(batch, head, q_idx, kv_idx):
+        del batch, head
+        q_is_clean = q_idx < clean_len
+        kv_is_clean = kv_idx < clean_len
+
+        q_clean_pos = q_idx
+        q_noisy_pos = q_idx - clean_len + noisy_position_offset
+        q_noisy_block = q_noisy_pos // block_size
+
+        kv_clean_pos = kv_idx
+        kv_clean_block = kv_clean_pos // block_size
+        kv_noisy_pos = kv_idx - clean_len + noisy_position_offset
+        kv_noisy_block = kv_noisy_pos // block_size
+
+        clean_to_clean = q_is_clean & kv_is_clean & (q_clean_pos >= kv_clean_pos)
+        noisy_to_clean = (~q_is_clean) & kv_is_clean & (q_noisy_block > kv_clean_block)
+        noisy_to_noisy = (
+            (~q_is_clean)
+            & (~kv_is_clean)
+            & (q_noisy_block == kv_noisy_block)
+            & (q_noisy_pos >= kv_noisy_pos)
+        )
+        return clean_to_clean | noisy_to_clean | noisy_to_noisy
+
+    return _make_flex_attention_mask(
+        mask_mod,
+        total_len,
+        total_len,
+        batch_size,
+        device,
+    )
+
+
+def make_decoder_fuse_cs_ar_magi_attention_mask(
+    seq_len: int,
+    block_size: int,
+    batch_size: int,
+    *,
+    clean_seq_len: int | None = None,
+    noisy_position_offset: int = 0,
+    device=None,
+) -> MagiAttentionMask:
+    if clean_seq_len is None:
+        clean_seq_len = seq_len
+    _validate_clean_stream_mask_args(
+        seq_len,
+        block_size,
+        1,
+        clean_seq_len,
+        noisy_position_offset,
+    )
+
+    clean_len = clean_seq_len
+    total_len = clean_len + seq_len
+    num_clean_blocks = clean_len // block_size
+    num_noisy_blocks = seq_len // block_size
+
+    q_ranges: list[tuple[int, int]] = []
+    k_ranges: list[tuple[int, int]] = []
+    attn_types: list[int] = []
+
+    for batch_idx in range(batch_size):
+        offset = batch_idx * total_len
+        clean_offset = offset
+        noisy_offset = offset + clean_len
+
+        for block_idx in range(num_clean_blocks):
+            q_start = clean_offset + block_idx * block_size
+            q_end = q_start + block_size
+            if block_idx > 0:
+                q_ranges.append((q_start, q_end))
+                k_ranges.append((clean_offset, q_start))
+                attn_types.append(MAGI_ATTN_FULL)
+            q_ranges.append((q_start, q_end))
+            k_ranges.append((q_start, q_end))
+            attn_types.append(MAGI_ATTN_CAUSAL)
+
+        for local_block_idx in range(num_noisy_blocks):
+            local_start = local_block_idx * block_size
+            local_end = local_start + block_size
+            abs_block_idx = (noisy_position_offset + local_start) // block_size
+            q_start = noisy_offset + local_start
+            q_end = noisy_offset + local_end
+
+            clean_k_end = min(clean_offset + abs_block_idx * block_size, clean_offset + clean_len)
+            if clean_k_end > clean_offset:
+                q_ranges.append((q_start, q_end))
+                k_ranges.append((clean_offset, clean_k_end))
+                attn_types.append(MAGI_ATTN_FULL)
+
+            q_ranges.append((q_start, q_end))
+            k_ranges.append((q_start, q_end))
+            attn_types.append(MAGI_ATTN_CAUSAL)
+
+    return _magi_mask(
+        q_ranges,
+        k_ranges,
+        attn_types,
+        max_seqlen_q=block_size,
+        q_len=total_len,
+        kv_len=total_len,
+        batch_size=batch_size,
+        device=device,
+    )

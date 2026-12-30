@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 from pathlib import Path
 from typing import Iterable
@@ -38,6 +39,7 @@ from megatron.core.models.common.embeddings.rope_utils import apply_rotary_pos_e
 from megatron.core.enums import ModelType
 from megatron.core.tensor_parallel.mappings import gather_from_tensor_model_parallel_region
 from megatron.core.tokenizers.utils.build_tokenizer import build_tokenizer
+from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.typed_torch import apply_module
 from megatron.training import get_args, print_rank_0
 from megatron.training.arguments import core_transformer_config_from_args
@@ -45,6 +47,7 @@ from megatron.training.checkpointing import load_checkpoint
 from megatron.training.initialize import initialize_megatron
 from megatron.training.training import get_model, unwrap_model
 
+from megatron_diffar.data import build_prev_token_ids_and_null_mask
 from megatron_diffar.masks import (
     make_causal_clean_encoder_attention_mask,
     make_causal_clean_encoder_flex_attention_mask,
@@ -60,6 +63,9 @@ from megatron_diffar.masks import (
     make_decoder_clean_stream_flex_attention_mask,
     make_decoder_clean_stream_magi_attention_mask,
     make_decoder_flex_attention_mask,
+    make_decoder_fuse_cs_ar_attention_mask,
+    make_decoder_fuse_cs_ar_flex_attention_mask,
+    make_decoder_fuse_cs_ar_magi_attention_mask,
     make_decoder_magi_attention_mask,
     make_decoder_prefix_attention_mask,
     make_decoder_prefix_clean_latent_attention_mask,
@@ -74,7 +80,12 @@ from megatron_diffar.masks import (
     make_encoder_flex_attention_mask,
     make_encoder_magi_attention_mask,
 )
-from megatron_diffar.model import build_diffar_model_from_args
+from megatron_diffar.model import (
+    CAUSAL_CLEAN_ENCODER_MODES,
+    FUSE_CONDITIONING_MODES,
+    SELF_ATTN_DECODER_MODES,
+    build_diffar_model_from_args,
+)
 
 
 def _add_sampling_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
@@ -92,9 +103,34 @@ def _add_sampling_args(parser: argparse.ArgumentParser) -> argparse.ArgumentPars
             "prefix+cl",
             "prefix+cs",
             "prefix+cs+ar",
+            "fuse+cs+ar",
         ],
         default="tok",
     )
+    diffar.add_argument("--diffar-eod-token-id", type=int, default=-1)
+    diffar.add_argument("--diffar-fuse-zero-init", action="store_true", default=False)
+    diffar.add_argument("--diffar-no-encoder-final-norm", action="store_true", default=False)
+    diffar.add_argument("--diffar-trainable-mask-embedding", action="store_true", default=False)
+    diffar.add_argument("--diffar-valid-vocab-size", type=int, default=-1)
+    diffar.add_argument("--diffar-gated-lora", action="store_true", default=False)
+    diffar.add_argument("--diffar-lora-rank", type=int, default=64)
+    diffar.add_argument("--diffar-lora-alpha", type=float, default=128.0)
+    diffar.add_argument(
+        "--diffar-lora-clean-stream",
+        choices=["off", "shared"],
+        default="off",
+    )
+    diffar.add_argument("--diffar-init-from-hf", type=str, default=None)
+    diffar.add_argument(
+        "--diffar-load-adapter",
+        type=str,
+        default=None,
+        help=(
+            "Exported DiffAR v1.2 adapter dir (adapter_model.safetensors + adapter_config.json) "
+            "loaded on top of --diffar-init-from-hf; mutually exclusive with --load."
+        ),
+    )
+    diffar.add_argument("--diffar-freeze-base", action="store_true", default=False)
     diffar.add_argument(
         "--diffar-mdlm-no-decoder",
         action="store_true",
@@ -192,6 +228,15 @@ def _add_sampling_args(parser: argparse.ArgumentParser) -> argparse.ArgumentPars
             "Requires --sample-use-kv-cache and block encoder refresh."
         ),
     )
+    sample.add_argument(
+        "--sample-use-cuda-graph",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Capture CUDA graphs for static-shape DiffAR block-refresh/stride inference "
+            "(CUDA + --sample-use-kv-cache + fuse conditioning; falls back to eager otherwise)."
+        ),
+    )
     # Inference-only entrypoint: disable Megatron's wgrad-accumulation fusion by
     # default so sampling works without NVIDIA Apex's fused_weight_gradient_mlp_cuda.
     parser.set_defaults(gradient_accumulation_fusion=False)
@@ -230,9 +275,22 @@ def _unwrap_single_model(model):
 
 def _build_model():
     # Inference never runs backward/wgrad accumulation; keep fusion off even if loaded via checkpoint args.
-    get_args().gradient_accumulation_fusion = False
+    args = get_args()
+    args.gradient_accumulation_fusion = False
     model = get_model(_diffar_model_provider, ModelType.encoder_or_decoder, wrap_with_ddp=False)
-    load_checkpoint(model, optimizer=None, opt_param_scheduler=None, strict=True)
+    adapter_dir = getattr(args, "diffar_load_adapter", None)
+    if adapter_dir and getattr(args, "load", None):
+        raise ValueError("--load and --diffar-load-adapter are mutually exclusive")
+    if adapter_dir and not getattr(args, "diffar_init_from_hf", None):
+        raise ValueError("--diffar-load-adapter requires --diffar-init-from-hf (the frozen base)")
+    if getattr(args, "load", None):
+        load_checkpoint(model, optimizer=None, opt_param_scheduler=None, strict=True)
+    elif getattr(args, "diffar_init_from_hf", None):
+        from megatron_diffar.hf_qwen3_bridge import load_hf_qwen3_into_diffar, load_v12_adapter_into_diffar
+
+        load_hf_qwen3_into_diffar(_unwrap_single_model(model), args.diffar_init_from_hf)
+        if adapter_dir:
+            load_v12_adapter_into_diffar(_unwrap_single_model(model), adapter_dir, args=args)
     for module in model:
         module.eval()
     return _unwrap_single_model(model)
@@ -328,6 +386,8 @@ def _fallback_prompt_token(tokenizer) -> int:
 def _infer_valid_vocab_size(args, tokenizer, logits_vocab_size: int) -> int:
     if args.sample_valid_vocab_size is not None:
         return min(int(args.sample_valid_vocab_size), logits_vocab_size)
+    if int(getattr(args, "diffar_valid_vocab_size", -1)) > 0:
+        return min(int(args.diffar_valid_vocab_size), logits_vocab_size)
 
     candidates = []
     tokenizer_vocab_size = getattr(tokenizer, "vocab_size", None)
@@ -359,9 +419,9 @@ def _validate_clean_compression_args(args) -> None:
         raise ValueError("--diffar-clean-compression-rate must be positive")
     if mode == "none" and rate != 1:
         raise ValueError("--diffar-clean-compression-rate must be 1 when compression is 'none'")
-    if args.diffar_decoder_conditioning == "prefix+cs+ar" and mode != "none":
+    if args.diffar_decoder_conditioning in CAUSAL_CLEAN_ENCODER_MODES and mode != "none":
         raise ValueError(
-            "--diffar-decoder-conditioning prefix+cs+ar "
+            f"--diffar-decoder-conditioning {args.diffar_decoder_conditioning} "
             "requires --diffar-clean-compression none"
         )
     if mode != "none":
@@ -445,6 +505,15 @@ def _build_masks(
                 noisy_position_offset=noisy_position_offset,
                 device=device,
             )
+        elif args.diffar_decoder_conditioning == "fuse+cs+ar":
+            decoder_mask = make_decoder_fuse_cs_ar_magi_attention_mask(
+                seq_len,
+                block_size,
+                batch_size,
+                clean_seq_len=clean_seq_len,
+                noisy_position_offset=noisy_position_offset,
+                device=device,
+            )
         elif args.diffar_decoder_conditioning == "tok+cl":
             decoder_mask = make_decoder_tf_full_cross_magi_attention_mask(
                 seq_len,
@@ -461,7 +530,7 @@ def _build_masks(
             make_causal_clean_encoder_magi_attention_mask(
                 seq_len, block_size, batch_size, device=device
             )
-            if args.diffar_decoder_conditioning == "prefix+cs+ar"
+            if args.diffar_decoder_conditioning in CAUSAL_CLEAN_ENCODER_MODES
             else (
                 make_encoder_magi_attention_mask(seq_len, block_size, batch_size, device=device)
                 if compression == "none"
@@ -507,6 +576,15 @@ def _build_masks(
                 noisy_position_offset=noisy_position_offset,
                 device=device,
             )
+        elif args.diffar_decoder_conditioning == "fuse+cs+ar":
+            decoder_mask = make_decoder_fuse_cs_ar_flex_attention_mask(
+                seq_len,
+                block_size,
+                batch_size,
+                clean_seq_len=clean_seq_len,
+                noisy_position_offset=noisy_position_offset,
+                device=device,
+            )
         elif args.diffar_decoder_conditioning == "tok+cl":
             decoder_mask = make_decoder_tf_full_cross_flex_attention_mask(
                 seq_len,
@@ -523,7 +601,7 @@ def _build_masks(
             make_causal_clean_encoder_flex_attention_mask(
                 seq_len, block_size, batch_size, device=device
             )
-            if args.diffar_decoder_conditioning == "prefix+cs+ar"
+            if args.diffar_decoder_conditioning in CAUSAL_CLEAN_ENCODER_MODES
             else (
                 make_encoder_flex_attention_mask(seq_len, block_size, batch_size, device=device)
                 if compression == "none"
@@ -564,6 +642,14 @@ def _build_masks(
                 noisy_position_offset=noisy_position_offset,
                 device=device,
             )
+        elif args.diffar_decoder_conditioning == "fuse+cs+ar":
+            decoder_mask = make_decoder_fuse_cs_ar_attention_mask(
+                seq_len,
+                block_size,
+                clean_seq_len=clean_seq_len,
+                noisy_position_offset=noisy_position_offset,
+                device=device,
+            )
         elif args.diffar_decoder_conditioning == "tok+cl":
             decoder_mask = make_decoder_tf_full_cross_attention_mask(
                 seq_len,
@@ -575,7 +661,7 @@ def _build_masks(
             decoder_mask = make_decoder_attention_mask(seq_len, block_size, device=device)
         encoder_mask = (
             make_causal_clean_encoder_attention_mask(seq_len, block_size, device=device)
-            if args.diffar_decoder_conditioning == "prefix+cs+ar"
+            if args.diffar_decoder_conditioning in CAUSAL_CLEAN_ENCODER_MODES
             else (
                 make_encoder_attention_mask(seq_len, block_size, device=device)
                 if compression == "none"
@@ -593,7 +679,9 @@ def _build_masks(
 
 
 def _encode_for_decode(model, clean, noisy, encoder_mask, args):
-    if args.diffar_decoder_conditioning in {"prefix+cl", "prefix+cs", "prefix+cs+ar", "tok+cl"}:
+    if args.diffar_decoder_conditioning in (
+        {"prefix+cl", "prefix+cs", "prefix+cs+ar", "tok+cl"} | FUSE_CONDITIONING_MODES
+    ):
         return model._encode_streams(
             clean_input_ids=clean,
             noisy_input_ids=noisy,
@@ -614,7 +702,13 @@ def _decode_logits(
     prefix_input=None,
     clean_encoder_hidden_states=None,
     noisy_position_offset: int = 0,
+    prev_input_ids=None,
+    prev_is_null=None,
 ):
+    decode_kwargs = {}
+    if prev_input_ids is not None or prev_is_null is not None:
+        decode_kwargs["prev_input_ids"] = prev_input_ids
+        decode_kwargs["prev_is_null"] = prev_is_null
     decoder_hidden_states = model._decode(
         decoder_input_ids=decoder_input,
         encoder_hidden_states=encoder_hidden_states,
@@ -622,10 +716,12 @@ def _decode_logits(
         prefix_input_ids=prefix_input,
         clean_encoder_hidden_states=clean_encoder_hidden_states,
         noisy_position_offset=noisy_position_offset,
+        **decode_kwargs,
     )
     if model.diffar_config.decoder_conditioning in {
         "prefix+cs",
         "prefix+cs+ar",
+        "fuse+cs+ar",
     }:
         if clean_encoder_hidden_states is None:
             raise ValueError("clean-stream decoding requires clean_encoder_hidden_states")
@@ -646,14 +742,7 @@ def _linear_output(module, hidden_states: torch.Tensor) -> torch.Tensor:
 
 
 def _embed_position_range(model, token_ids: torch.Tensor, position_start: int) -> torch.Tensor:
-    position_ids = torch.arange(
-        int(position_start),
-        int(position_start) + token_ids.size(1),
-        dtype=torch.long,
-        device=token_ids.device,
-    ).unsqueeze(0)
-    position_ids = position_ids.expand_as(token_ids)
-    return model.embedding(input_ids=token_ids, position_ids=position_ids)
+    return model._embed_with_position_offset(token_ids, position_start)
 
 
 def _embed_single_position(model, token_ids: torch.Tensor, position: int) -> torch.Tensor:
@@ -723,7 +812,10 @@ def _dense_attention_from_megatron_mask(
         # Megatron boolean masks use True=masked; SDPA accepts additive masks directly.
         attn_bias = torch.zeros(attention_mask.shape, dtype=q.dtype, device=q.device)
         attn_bias = attn_bias.masked_fill(attention_mask, float("-inf"))
-    output = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_bias, dropout_p=0.0)
+    enable_gqa = q.size(1) != k.size(1)
+    output = F.scaled_dot_product_attention(
+        q, k, v, attn_mask=attn_bias, dropout_p=0.0, enable_gqa=enable_gqa
+    )
     output = output.permute(2, 0, 1, 3).contiguous()
     return output.view(output.size(0), output.size(1), -1)
 
@@ -732,20 +824,23 @@ def _sdpa_from_bhsd_cache(
     query_sbhd: torch.Tensor,
     key_bhsd: torch.Tensor,
     value_bhsd: torch.Tensor,
-    cur_len: int,
+    cur_len: int | None,
     attn_bias: torch.Tensor | None = None,
+    *,
+    is_causal: bool = False,
 ) -> torch.Tensor:
     """Run SDPA directly on pre-allocated [B, H_kv, max_kv, D] buffers without permute/cat copies."""
     q = query_sbhd.permute(1, 2, 0, 3).contiguous()
-    k = key_bhsd[:, :, :cur_len, :]
-    v = value_bhsd[:, :, :cur_len, :]
+    k = key_bhsd if cur_len is None else key_bhsd[:, :, :cur_len, :]
+    v = value_bhsd if cur_len is None else value_bhsd[:, :, :cur_len, :]
     enable_gqa = q.size(1) != k.size(1)
     output = F.scaled_dot_product_attention(
         q,
         k,
         v,
-        attn_mask=attn_bias,
+        attn_mask=None if is_causal else attn_bias,
         dropout_p=0.0,
+        is_causal=is_causal,
         enable_gqa=enable_gqa,
     )
     output = output.permute(2, 0, 1, 3).contiguous()
@@ -927,30 +1022,31 @@ def _extend_diffar_encoder_clean_cache(
         base_rope = model._rope(block_end) if model.position_embedding_type == "rope" else None
         rope = base_rope[rope_positions] if base_rope is not None else None
 
-        for layer_idx, layer in enumerate(model.encoder.layers):
-            hidden_states, key, value = _encoder_layer_forward_cached(
-                model,
-                layer,
-                hidden_states,
-                cached_key=cache["layer_keys"][layer_idx],
-                cached_value=cache["layer_values"][layer_idx],
-                position_start=cached_len,
-                base_rope=base_rope,
-                rope=rope,
-            )
-            cache["layer_keys"][layer_idx] = (
-                key
-                if cache["layer_keys"][layer_idx] is None
-                else torch.cat([cache["layer_keys"][layer_idx], key], dim=0)
-            )
-            cache["layer_values"][layer_idx] = (
-                value
-                if cache["layer_values"][layer_idx] is None
-                else torch.cat([cache["layer_values"][layer_idx], value], dim=0)
-            )
+        with model.lora_stream_context(clean_len=hidden_states.size(0)):
+            for layer_idx, layer in enumerate(model.encoder.layers):
+                hidden_states, key, value = _encoder_layer_forward_cached(
+                    model,
+                    layer,
+                    hidden_states,
+                    cached_key=cache["layer_keys"][layer_idx],
+                    cached_value=cache["layer_values"][layer_idx],
+                    position_start=cached_len,
+                    base_rope=base_rope,
+                    rope=rope,
+                )
+                cache["layer_keys"][layer_idx] = (
+                    key
+                    if cache["layer_keys"][layer_idx] is None
+                    else torch.cat([cache["layer_keys"][layer_idx], key], dim=0)
+                )
+                cache["layer_values"][layer_idx] = (
+                    value
+                    if cache["layer_values"][layer_idx] is None
+                    else torch.cat([cache["layer_values"][layer_idx], value], dim=0)
+                )
 
         clean_hidden_states = hidden_states
-        if model.encoder.final_layernorm is not None:
+        if model.encoder.final_layernorm is not None and not isinstance(model.encoder.final_layernorm, IdentityOp):
             clean_hidden_states = apply_module(model.encoder.final_layernorm)(clean_hidden_states)
         cache["clean_hidden_states"] = (
             clean_hidden_states
@@ -994,18 +1090,19 @@ def _encode_current_noisy_with_encoder_cache(
         if model.position_embedding_type == "rope"
         else None
     )
-    for layer_idx, layer in enumerate(model.encoder.layers):
-        hidden_states, _, _ = _encoder_layer_forward_cached(
-            model,
-            layer,
-            hidden_states,
-            cached_key=encoder_cache["layer_keys"][layer_idx],
-            cached_value=encoder_cache["layer_values"][layer_idx],
-            position_start=block_start,
-            base_rope=base_rope,
-        )
+    with model.lora_stream_context(clean_len=0):
+        for layer_idx, layer in enumerate(model.encoder.layers):
+            hidden_states, _, _ = _encoder_layer_forward_cached(
+                model,
+                layer,
+                hidden_states,
+                cached_key=encoder_cache["layer_keys"][layer_idx],
+                cached_value=encoder_cache["layer_values"][layer_idx],
+                position_start=block_start,
+                base_rope=base_rope,
+            )
 
-    if model.encoder.final_layernorm is not None:
+    if model.encoder.final_layernorm is not None and not isinstance(model.encoder.final_layernorm, IdentityOp):
         hidden_states = apply_module(model.encoder.final_layernorm)(hidden_states)
     return hidden_states
 
@@ -1182,77 +1279,78 @@ def _decode_one_diffar_token_cached(
     layer_caches: list[dict],
     base_rope: torch.Tensor | None,
 ) -> torch.Tensor:
-    for layer, cache in zip(model.decoder.layers, layer_caches):
-        normed_decoder = apply_module(layer.input_layernorm)(hidden_states)
-        if isinstance(normed_decoder, tuple):
-            normed_decoder, residual = normed_decoder
-        else:
-            residual = hidden_states
-        if layer.config.fp32_residual_connection:
-            residual = residual.float()
+    with model.lora_stream_context(clean_len=0):
+        for layer, cache in zip(model.decoder.layers, layer_caches):
+            normed_decoder = apply_module(layer.input_layernorm)(hidden_states)
+            if isinstance(normed_decoder, tuple):
+                normed_decoder, residual = normed_decoder
+            else:
+                residual = hidden_states
+            if layer.config.fp32_residual_connection:
+                residual = residual.float()
 
-        attention = layer.cross_attention
-        query = _project_cross_attention_q(attention, normed_decoder)
-        decoder_key, decoder_value = _project_cross_attention_kv(attention, normed_decoder)
-        if base_rope is not None:
-            position_rope = base_rope[position : position + 1]
-            query = _apply_rope(model, query, position_rope)
-            decoder_key = _apply_rope(model, decoder_key, position_rope)
+            attention = layer.cross_attention
+            query = _project_cross_attention_q(attention, normed_decoder)
+            decoder_key, decoder_value = _project_cross_attention_kv(attention, normed_decoder)
+            if base_rope is not None:
+                position_rope = base_rope[position : position + 1]
+                query = _apply_rope(model, query, position_rope)
+                decoder_key = _apply_rope(model, decoder_key, position_rope)
 
-        _append_sbhd_to_bhsd_buffer(
-            cache,
-            decoder_key,
-            decoder_value,
-            min_capacity=int(cache.get("buf_capacity", 64)),
-        )
-        if cache["clean_len"] is None:
-            dec_len = int(cache["buf_len"]) - int(cache["context_len"])
-            mask = torch.cat(
-                [
-                    decoder_mask[
-                        :,
-                        :,
-                        position : position + 1,
-                        cache["context_start"] : cache["context_start"] + cache["context_len"],
+            _append_sbhd_to_bhsd_buffer(
+                cache,
+                decoder_key,
+                decoder_value,
+                min_capacity=int(cache.get("buf_capacity", 64)),
+            )
+            if cache["clean_len"] is None:
+                dec_len = int(cache["buf_len"]) - int(cache["context_len"])
+                mask = torch.cat(
+                    [
+                        decoder_mask[
+                            :,
+                            :,
+                            position : position + 1,
+                            cache["context_start"] : cache["context_start"] + cache["context_len"],
+                        ],
+                        decoder_mask[
+                            :,
+                            :,
+                            position : position + 1,
+                            seq_len + block_start : seq_len + block_start + dec_len,
+                        ],
                     ],
-                    decoder_mask[
-                        :,
-                        :,
-                        position : position + 1,
-                        seq_len + block_start : seq_len + block_start + dec_len,
-                    ],
-                ],
-                dim=-1,
-            )
-            attn_bias = torch.zeros(mask.shape, dtype=query.dtype, device=query.device).masked_fill(
-                mask, float("-inf")
-            )
-            context_layer = _sdpa_from_bhsd_cache(
-                query,
-                cache["k_buf"],
-                cache["v_buf"],
-                int(cache["buf_len"]),
-                attn_bias=attn_bias,
-            )
-        else:
-            # In prefix+cl mode every cached entry (clean latents, earlier prefix tokens,
-            # and causal noisy tokens <= position) is visible, so attn_bias is None.
-            context_layer = _sdpa_from_bhsd_cache(
-                query,
-                cache["k_buf"],
-                cache["v_buf"],
-                int(cache["buf_len"]),
-                attn_bias=None,
-            )
-        attention_output_with_bias = attention.linear_proj(context_layer)
+                    dim=-1,
+                )
+                attn_bias = torch.zeros(mask.shape, dtype=query.dtype, device=query.device).masked_fill(
+                    mask, float("-inf")
+                )
+                context_layer = _sdpa_from_bhsd_cache(
+                    query,
+                    cache["k_buf"],
+                    cache["v_buf"],
+                    int(cache["buf_len"]),
+                    attn_bias=attn_bias,
+                )
+            else:
+                # In prefix+cl mode every cached entry (clean latents, earlier prefix tokens,
+                # and causal noisy tokens <= position) is visible, so attn_bias is None.
+                context_layer = _sdpa_from_bhsd_cache(
+                    query,
+                    cache["k_buf"],
+                    cache["v_buf"],
+                    int(cache["buf_len"]),
+                    attn_bias=None,
+                )
+            attention_output_with_bias = attention.linear_proj(context_layer)
 
-        with layer.bias_dropout_add_exec_handler():
-            hidden_states = layer.cross_attn_bda(layer.training, layer.config.bias_dropout_fusion)(
-                attention_output_with_bias, residual, layer.hidden_dropout
-            )
-        hidden_states = layer._forward_mlp(hidden_states)
+            with layer.bias_dropout_add_exec_handler():
+                hidden_states = layer.cross_attn_bda(layer.training, layer.config.bias_dropout_fusion)(
+                    attention_output_with_bias, residual, layer.hidden_dropout
+                )
+            hidden_states = layer._forward_mlp(hidden_states)
 
-    if model.decoder.final_layernorm is not None:
+    if model.decoder.final_layernorm is not None and not isinstance(model.decoder.final_layernorm, IdentityOp):
         hidden_states = apply_module(model.decoder.final_layernorm)(hidden_states)
     return hidden_states
 
@@ -1295,12 +1393,13 @@ def _sample_token(
     if temperature < 0.0:
         raise ValueError("--sample-temperature must be non-negative")
 
+    if temperature == 0.0:
+        # argmax is order-invariant to bf16/fp32; slice valid vocab without full-vocab fp32 copy.
+        return torch.argmax(logits[:, :valid_vocab_size], dim=-1, keepdim=True)
+
     logits = logits.float()
     if valid_vocab_size < logits.size(-1):
         logits[:, valid_vocab_size:] = float("-inf")
-
-    if temperature == 0.0:
-        return torch.argmax(logits, dim=-1, keepdim=True)
 
     logits = logits / max(temperature, 1e-6)
     if top_k > 0:
@@ -1369,12 +1468,25 @@ def _sample_token_synced(logits: torch.Tensor, generator: torch.Generator, args,
     return token
 
 
+_DEFAULT_SAMPLE_TOKEN_SYNCED = _sample_token_synced
+
+
 @torch.inference_mode()
-def generate_diffar(model, prompt: torch.Tensor, tokenizer, args) -> torch.Tensor:
+def generate_diffar(model, prompt: torch.Tensor, tokenizer, args, stop_callback=None) -> torch.Tensor:
     if getattr(args, "diffar_clean_qformer_use_kv_cache", False) and not getattr(
         args, "sample_use_kv_cache", False
     ):
         raise ValueError("--diffar-clean-qformer-use-kv-cache requires --sample-use-kv-cache")
+    if (
+        getattr(args, "sample_use_kv_cache", False)
+        and args.diffar_decoder_conditioning in FUSE_CONDITIONING_MODES
+    ):
+        stride = int(getattr(args, "diffar_refresh_stride", 0) or 0)
+        if args.diffar_refresh_mode == "token" or (
+            stride > 0 and stride < int(args.diffar_block_size)
+        ):
+            return generate_stride(model, prompt, tokenizer, args, stop_callback=stop_callback)
+        return generate_block_refresh_cached(model, prompt, tokenizer, args, stop_callback=stop_callback)
     if (
         getattr(args, "sample_use_kv_cache", False)
         and args.diffar_decoder_conditioning in {"prefix+cs", "prefix+cs+ar"}
@@ -1392,7 +1504,7 @@ def generate_diffar(model, prompt: torch.Tensor, tokenizer, args) -> torch.Tenso
             "use non-cached sampling."
         )
     if getattr(args, "sample_use_kv_cache", False):
-        return generate_diffar_cached(model, prompt, tokenizer, args)
+        return generate_diffar_cached(model, prompt, tokenizer, args, stop_callback=stop_callback)
     if getattr(args, "sample_use_encoder_kv_cache", False):
         raise ValueError("--sample-use-encoder-kv-cache requires --sample-use-kv-cache")
 
@@ -1425,6 +1537,11 @@ def generate_diffar(model, prompt: torch.Tensor, tokenizer, args) -> torch.Tenso
     generator.manual_seed(int(args.seed))
 
     stop_eos_id = _resolve_stop_eos_token_id(tokenizer, args)
+    finished = (
+        torch.zeros((batch_size,), dtype=torch.bool, device=device)
+        if stop_eos_id is not None
+        else None
+    )
     out = prompt
     valid_vocab_size = None
     emitted_new_tokens = 0
@@ -1456,10 +1573,10 @@ def generate_diffar(model, prompt: torch.Tensor, tokenizer, args) -> torch.Tenso
             decoder_input[:, block_start + 1 : block_start + residual + 1] = residual_tokens
 
         encoder_mask, decoder_mask = _build_masks(seq_len, batch_size, args, device, masks_cache)
-        clean_stream_mode = args.diffar_decoder_conditioning in {
-            "prefix+cs",
-            "prefix+cs+ar",
-        }
+        clean_stream_mode = args.diffar_decoder_conditioning in (
+            {"prefix+cs", "prefix+cs+ar"} | FUSE_CONDITIONING_MODES
+        )
+        is_fuse_mode = args.diffar_decoder_conditioning in FUSE_CONDITIONING_MODES
 
         def encode_current_noisy():
             return _encode_for_decode(model, clean, noisy, encoder_mask, args)
@@ -1491,6 +1608,15 @@ def generate_diffar(model, prompt: torch.Tensor, tokenizer, args) -> torch.Tenso
                 noisy_position_offset=block_start,
             )
             clean_len = block_start // int(args.diffar_clean_compression_rate)
+            prev_ids_slice = None
+            prev_null_slice = None
+            if is_fuse_mode:
+                eod_id = int(getattr(model.diffar_config, "eod_token_id", -1))
+                full_prev_ids, full_prev_null = build_prev_token_ids_and_null_mask(
+                    prefix_arg, eod_token_id=eod_id
+                )
+                prev_ids_slice = full_prev_ids[:, block_start : block_start + block_size]
+                prev_null_slice = full_prev_null[:, block_start : block_start + block_size]
             return _decode_logits(
                 model,
                 None,
@@ -1499,6 +1625,8 @@ def generate_diffar(model, prompt: torch.Tensor, tokenizer, args) -> torch.Tenso
                 prefix_input=prefix_arg[:, block_start : block_start + block_size],
                 clean_encoder_hidden_states=clean_encoder_hidden_states_arg[:clean_len],
                 noisy_position_offset=block_start,
+                prev_input_ids=prev_ids_slice,
+                prev_is_null=prev_null_slice,
             )
 
         def select_step_logits(logits, offset: int):
@@ -1525,13 +1653,9 @@ def generate_diffar(model, prompt: torch.Tensor, tokenizer, args) -> torch.Tenso
             if valid_vocab_size is None:
                 valid_vocab_size = _infer_valid_vocab_size(args, tokenizer, step_logits.size(-1))
             token = _sample_token_synced(step_logits, generator, args, valid_vocab_size)
+            token, hit_eos = _update_eos_finished(token, finished, stop_eos_id)
             block_tokens.append(token)
             emitted_new_tokens += 1
-            hit_eos = (
-                stop_eos_id is not None
-                and batch_size == 1
-                and int(token[0, 0].item()) == stop_eos_id
-            )
             if emitted_new_tokens >= max_new_tokens or hit_eos:
                 stop_now = True
                 break
@@ -1543,12 +1667,38 @@ def generate_diffar(model, prompt: torch.Tensor, tokenizer, args) -> torch.Tenso
             out = torch.cat([out, torch.cat(block_tokens, dim=1)], dim=1)
         if stop_now:
             break
+        if (
+            stop_callback is not None
+            and batch_size == 1
+            and stop_callback(out[0, prompt.size(1) :])
+        ):
+            break
 
     return out[:, : prompt.size(1) + max_new_tokens]
 
 
 @torch.inference_mode()
-def generate_diffar_cached(model, prompt: torch.Tensor, tokenizer, args) -> torch.Tensor:
+def _update_eos_finished(
+    token: torch.Tensor,
+    finished: Optional[torch.Tensor],
+    stop_eos_id: Optional[int],
+) -> tuple[torch.Tensor, bool]:
+    """Track per-row EOS completion across B >= 1; return (possibly padded token, all_done)."""
+    if finished is None or stop_eos_id is None:
+        return token, False
+    if finished.numel() == 1:
+        hit = int(token[0, 0].item()) == stop_eos_id
+        if hit:
+            finished[0] = True
+        return token, hit
+    if bool(finished.any().item()):
+        eos_fill = torch.full_like(token, stop_eos_id)
+        token = torch.where(finished.unsqueeze(1), eos_fill, token)
+    finished.logical_or_(token.squeeze(1).eq(stop_eos_id))
+    return token, bool(finished.all().item())
+
+
+def generate_diffar_cached(model, prompt: torch.Tensor, tokenizer, args, stop_callback=None) -> torch.Tensor:
     if getattr(args, "diffar_clean_qformer_use_kv_cache", False) and not getattr(
         args, "sample_use_encoder_kv_cache", False
     ):
@@ -1618,6 +1768,11 @@ def generate_diffar_cached(model, prompt: torch.Tensor, tokenizer, args) -> torc
     generator.manual_seed(int(args.seed))
 
     stop_eos_id = _resolve_stop_eos_token_id(tokenizer, args)
+    finished = (
+        torch.zeros((batch_size,), dtype=torch.bool, device=device)
+        if stop_eos_id is not None
+        else None
+    )
     out = prompt
     valid_vocab_size = None
     emitted_new_tokens = 0
@@ -1788,13 +1943,9 @@ def generate_diffar_cached(model, prompt: torch.Tensor, tokenizer, args) -> torc
             if valid_vocab_size is None:
                 valid_vocab_size = _infer_valid_vocab_size(args, tokenizer, step_logits.size(-1))
             token = _sample_token_synced(step_logits, generator, args, valid_vocab_size)
+            token, hit_eos = _update_eos_finished(token, finished, stop_eos_id)
             block_tokens.append(token)
             emitted_new_tokens += 1
-            hit_eos = (
-                stop_eos_id is not None
-                and batch_size == 1
-                and int(token[0, 0].item()) == stop_eos_id
-            )
             if emitted_new_tokens >= max_new_tokens or hit_eos:
                 stop_now = True
                 break
@@ -1811,6 +1962,12 @@ def generate_diffar_cached(model, prompt: torch.Tensor, tokenizer, args) -> torc
         if block_tokens:
             out = torch.cat([out, torch.cat(block_tokens, dim=1)], dim=1)
         if stop_now:
+            break
+        if (
+            stop_callback is not None
+            and batch_size == 1
+            and stop_callback(out[0, prompt.size(1) :])
+        ):
             break
 
     return out[:, : prompt.size(1) + max_new_tokens]
@@ -1984,6 +2141,35 @@ def _write_outputs(path: str, records: list[dict]) -> None:
 # ----------------------------------------------------------------------------------------------
 
 BLOCK_REFRESH_CONDITIONING = "prefix+cs+ar"
+BLOCK_REFRESH_CONDITIONINGS = {"prefix+cs+ar", "fuse+cs+ar"}
+
+
+def _fuse_step_prev_and_null(
+    x0: torch.Tensor,
+    prev_emitted: torch.Tensor | None,
+    *,
+    block_start: int,
+    offset: int,
+    batch_size: int,
+    device: torch.device,
+    eod_token_id: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build (prev_token_id [B, 1], is_null [B, 1]) for residual Fuse at position=block_start+offset."""
+    position = block_start + offset
+    if position == 0:
+        prev_tok = torch.zeros((batch_size, 1), dtype=torch.long, device=device)
+        is_null = torch.ones((batch_size, 1), dtype=torch.bool, device=device)
+        return prev_tok, is_null
+    if offset == 0:
+        prev_tok = x0[:, block_start - 1 : block_start]
+    else:
+        assert prev_emitted is not None
+        prev_tok = prev_emitted
+    if eod_token_id >= 0:
+        is_null = prev_tok == eod_token_id
+    else:
+        is_null = torch.zeros((batch_size, 1), dtype=torch.bool, device=device)
+    return prev_tok, is_null
 
 
 def _build_causal_prefill_mask(
@@ -2083,45 +2269,66 @@ def _prefill_block_refresh_decoder_clean_block(
     chunk_len = chunk_encoder_hidden.size(0)
     device = chunk_encoder_hidden.device
     hidden_states = chunk_encoder_hidden
-    for layer_idx, layer in enumerate(model.decoder.layers):
-        normed_decoder = apply_module(layer.input_layernorm)(hidden_states)
-        if isinstance(normed_decoder, tuple):
-            normed_decoder, residual = normed_decoder
-        else:
-            residual = hidden_states
-        if layer.config.fp32_residual_connection:
-            residual = residual.float()
-
-        attention = layer.cross_attention
-        query = _project_cross_attention_q(attention, normed_decoder)
-        key, value = _project_cross_attention_kv(attention, normed_decoder)
-        if rope is not None:
-            query = _apply_rope(model, query, rope)
-            key = _apply_rope(model, key, rope)
-
-        cached_key = dec_cache["keys"][layer_idx]
-        cached_value = dec_cache["values"][layer_idx]
-        if cached_key is None:
-            full_key, full_value = key, value
-        else:
-            full_key = torch.cat([cached_key, key], dim=0)
-            full_value = torch.cat([cached_value, value], dim=0)
-        causal_mask = _build_causal_prefill_mask(
-            chunk_start=chunk_start,
-            chunk_len=chunk_len,
-            total_keys=full_key.size(0),
-            device=device,
-        )
-        context_layer = _dense_attention_from_megatron_mask(query, full_key, full_value, causal_mask)
-        attention_output_with_bias = attention.linear_proj(context_layer)
-
-        with layer.bias_dropout_add_exec_handler():
-            hidden_states = layer.cross_attn_bda(layer.training, layer.config.bias_dropout_fusion)(
-                attention_output_with_bias, residual, layer.hidden_dropout
+    use_self_attn = model.diffar_config.decoder_conditioning in SELF_ATTN_DECODER_MODES
+    with model.lora_stream_context(clean_len=chunk_encoder_hidden.size(0)):
+        for layer_idx, layer in enumerate(model.decoder.layers):
+            cached_key = dec_cache["keys"][layer_idx]
+            cached_value = dec_cache["values"][layer_idx]
+            total_keys = chunk_len if cached_key is None else cached_key.size(0) + chunk_len
+            causal_mask = _build_causal_prefill_mask(
+                chunk_start=chunk_start,
+                chunk_len=chunk_len,
+                total_keys=total_keys,
+                device=device,
             )
-        hidden_states = layer._forward_mlp(hidden_states)
-        dec_cache["keys"][layer_idx] = full_key
-        dec_cache["values"][layer_idx] = full_value
+            if use_self_attn:
+                hidden_states, key, value = _encoder_layer_forward_causal_cached(
+                    model,
+                    layer,
+                    hidden_states,
+                    cached_key=cached_key,
+                    cached_value=cached_value,
+                    rope=rope,
+                    attention_mask=causal_mask,
+                )
+                dec_cache["keys"][layer_idx] = (
+                    key if cached_key is None else torch.cat([cached_key, key], dim=0)
+                )
+                dec_cache["values"][layer_idx] = (
+                    value if cached_value is None else torch.cat([cached_value, value], dim=0)
+                )
+                continue
+
+            normed_decoder = apply_module(layer.input_layernorm)(hidden_states)
+            if isinstance(normed_decoder, tuple):
+                normed_decoder, residual = normed_decoder
+            else:
+                residual = hidden_states
+            if layer.config.fp32_residual_connection:
+                residual = residual.float()
+
+            attention = layer.cross_attention
+            query = _project_cross_attention_q(attention, normed_decoder)
+            key, value = _project_cross_attention_kv(attention, normed_decoder)
+            if rope is not None:
+                query = _apply_rope(model, query, rope)
+                key = _apply_rope(model, key, rope)
+
+            if cached_key is None:
+                full_key, full_value = key, value
+            else:
+                full_key = torch.cat([cached_key, key], dim=0)
+                full_value = torch.cat([cached_value, value], dim=0)
+            context_layer = _dense_attention_from_megatron_mask(query, full_key, full_value, causal_mask)
+            attention_output_with_bias = attention.linear_proj(context_layer)
+
+            with layer.bias_dropout_add_exec_handler():
+                hidden_states = layer.cross_attn_bda(layer.training, layer.config.bias_dropout_fusion)(
+                    attention_output_with_bias, residual, layer.hidden_dropout
+                )
+            hidden_states = layer._forward_mlp(hidden_states)
+            dec_cache["keys"][layer_idx] = full_key
+            dec_cache["values"][layer_idx] = full_value
     # The last layer's outputs (and the final layernorm) never feed anything:
     # clean decoder outputs are only consumed as K/V of the next layer, so we
     # can stop here.
@@ -2175,29 +2382,30 @@ def _extend_block_refresh_caches(
         )
 
         hidden_states = clean_block_hidden
-        for layer_idx, layer in enumerate(model.encoder.layers):
-            hidden_states, key, value = _encoder_layer_forward_causal_cached(
-                model,
-                layer,
-                hidden_states,
-                cached_key=encoder_cache["layer_keys"][layer_idx],
-                cached_value=encoder_cache["layer_values"][layer_idx],
-                rope=rope,
-                attention_mask=encoder_causal_mask,
-            )
-            encoder_cache["layer_keys"][layer_idx] = (
-                key
-                if encoder_cache["layer_keys"][layer_idx] is None
-                else torch.cat([encoder_cache["layer_keys"][layer_idx], key], dim=0)
-            )
-            encoder_cache["layer_values"][layer_idx] = (
-                value
-                if encoder_cache["layer_values"][layer_idx] is None
-                else torch.cat([encoder_cache["layer_values"][layer_idx], value], dim=0)
-            )
+        with model.lora_stream_context(clean_len=clean_block_hidden.size(0)):
+            for layer_idx, layer in enumerate(model.encoder.layers):
+                hidden_states, key, value = _encoder_layer_forward_causal_cached(
+                    model,
+                    layer,
+                    hidden_states,
+                    cached_key=encoder_cache["layer_keys"][layer_idx],
+                    cached_value=encoder_cache["layer_values"][layer_idx],
+                    rope=rope,
+                    attention_mask=encoder_causal_mask,
+                )
+                encoder_cache["layer_keys"][layer_idx] = (
+                    key
+                    if encoder_cache["layer_keys"][layer_idx] is None
+                    else torch.cat([encoder_cache["layer_keys"][layer_idx], key], dim=0)
+                )
+                encoder_cache["layer_values"][layer_idx] = (
+                    value
+                    if encoder_cache["layer_values"][layer_idx] is None
+                    else torch.cat([encoder_cache["layer_values"][layer_idx], value], dim=0)
+                )
 
         clean_hidden_states = hidden_states
-        if model.encoder.final_layernorm is not None:
+        if model.encoder.final_layernorm is not None and not isinstance(model.encoder.final_layernorm, IdentityOp):
             clean_hidden_states = apply_module(model.encoder.final_layernorm)(clean_hidden_states)
         encoder_cache["clean_hidden_states"] = (
             clean_hidden_states
@@ -2243,17 +2451,18 @@ def _encode_noisy_block_block_refresh(
         if model.position_embedding_type == "rope"
         else None
     )
-    for layer_idx, layer in enumerate(model.encoder.layers):
-        hidden_states, _, _ = _encoder_layer_forward_cached(
-            model,
-            layer,
-            hidden_states,
-            cached_key=encoder_cache["layer_keys"][layer_idx],
-            cached_value=encoder_cache["layer_values"][layer_idx],
-            position_start=block_start,
-            base_rope=base_rope,
-        )
-    if model.encoder.final_layernorm is not None:
+    with model.lora_stream_context(clean_len=0):
+        for layer_idx, layer in enumerate(model.encoder.layers):
+            hidden_states, _, _ = _encoder_layer_forward_cached(
+                model,
+                layer,
+                hidden_states,
+                cached_key=encoder_cache["layer_keys"][layer_idx],
+                cached_value=encoder_cache["layer_values"][layer_idx],
+                position_start=block_start,
+                base_rope=base_rope,
+            )
+    if model.encoder.final_layernorm is not None and not isinstance(model.encoder.final_layernorm, IdentityOp):
         hidden_states = apply_module(model.encoder.final_layernorm)(hidden_states)
     return hidden_states
 
@@ -2264,10 +2473,11 @@ def _init_block_refresh_per_block_buffers(
     num_layers: int,
     block_size: int,
     keep_prefix_lists: bool,
+    is_fuse_mode: bool = False,
 ) -> list[dict]:
-    """Initialize per-block SDPA [B, H_kv, clean_len + 2*S, D] KV buffers once per block."""
+    """Initialize per-block SDPA [B, H_kv, clean_len + (1 or 2)*S, D] KV buffers once per block."""
     clean_len = int(dec_clean_cache["clean_len"])
-    cap = clean_len + 2 * int(block_size)
+    cap = clean_len + (int(block_size) if is_fuse_mode else 2 * int(block_size))
     layer_caches = []
     for layer_idx in range(num_layers):
         clean_key = dec_clean_cache["keys"][layer_idx]
@@ -2299,76 +2509,841 @@ def _decode_one_block_refresh_token_cached(
     dec_clean_cache: dict,
     base_rope: torch.Tensor | None,
 ) -> torch.Tensor:
-    """One noisy-stream decoder step using pre-allocated contiguous [B, H_kv, cap, D] SDPA buffers."""
-    for layer_idx, (layer, cache) in enumerate(zip(model.decoder.layers, layer_caches)):
-        normed_decoder = apply_module(layer.input_layernorm)(hidden_states)
-        if isinstance(normed_decoder, tuple):
-            normed_decoder, residual = normed_decoder
-        else:
-            residual = hidden_states
-        if layer.config.fp32_residual_connection:
-            residual = residual.float()
+    """One noisy-stream decoder step using pre-allocated contiguous [B, H_kv, cap, D] SDPA buffers
+    ([prefix tokens | clean-stream cache | noisy stream] for prefix+cs+ar, or
+    [clean-stream cache | noisy stream] for fuse+cs+ar). Every cached entry is
+    visible to the query, so no attention mask is needed."""
+    use_self_attn = model.diffar_config.decoder_conditioning in SELF_ATTN_DECODER_MODES
+    with model.lora_stream_context(clean_len=0):
+        for layer_idx, (layer, cache) in enumerate(zip(model.decoder.layers, layer_caches)):
+            normed_decoder = apply_module(layer.input_layernorm)(hidden_states)
+            if isinstance(normed_decoder, tuple):
+                normed_decoder, residual = normed_decoder
+            else:
+                residual = hidden_states
+            if layer.config.fp32_residual_connection:
+                residual = residual.float()
 
-        attention = layer.cross_attention
-        query = _project_cross_attention_q(attention, normed_decoder)
-        noisy_key, noisy_value = _project_cross_attention_kv(attention, normed_decoder)
-        if base_rope is not None:
-            position_rope = base_rope[position : position + 1]
-            query = _apply_rope(model, query, position_rope)
-            noisy_key = _apply_rope(model, noisy_key, position_rope)
+            if use_self_attn:
+                attention = layer.self_attention
+                query, noisy_key, noisy_value = _project_self_attention_qkv(attention, normed_decoder)
+                bda = layer.self_attn_bda
+            else:
+                attention = layer.cross_attention
+                query = _project_cross_attention_q(attention, normed_decoder)
+                noisy_key, noisy_value = _project_cross_attention_kv(attention, normed_decoder)
+                bda = layer.cross_attn_bda
+            if base_rope is not None:
+                position_rope = base_rope[position : position + 1]
+                query = _apply_rope(model, query, position_rope)
+                noisy_key = _apply_rope(model, noisy_key, position_rope)
 
-        if "buf_capacity" in cache:
-            _append_sbhd_to_bhsd_buffer(
-                cache,
-                noisy_key,
-                noisy_value,
-                min_capacity=int(cache["buf_capacity"]),
-            )
-            context_layer = _sdpa_from_bhsd_cache(
-                query,
-                cache["k_buf"],
-                cache["v_buf"],
-                int(cache["buf_len"]),
-                attn_bias=None,
-            )
-        else:
-            cache["noisy_keys"].append(noisy_key)
-            cache["noisy_values"].append(noisy_value)
-            clean_key = dec_clean_cache["keys"][layer_idx]
-            clean_value = dec_clean_cache["values"][layer_idx]
-            key_parts = [k for k in [*cache["prefix_keys"], clean_key, *cache["noisy_keys"]] if k is not None]
-            value_parts = [
-                v for v in [*cache["prefix_values"], clean_value, *cache["noisy_values"]] if v is not None
-            ]
-            key = torch.cat(key_parts, dim=0)
-            value = torch.cat(value_parts, dim=0)
-            context_layer = _dense_attention_from_megatron_mask(query, key, value, None)
-        attention_output_with_bias = attention.linear_proj(context_layer)
+            if "buf_capacity" in cache:
+                _append_sbhd_to_bhsd_buffer(
+                    cache,
+                    noisy_key,
+                    noisy_value,
+                    min_capacity=int(cache["buf_capacity"]),
+                )
+                context_layer = _sdpa_from_bhsd_cache(
+                    query,
+                    cache["k_buf"],
+                    cache["v_buf"],
+                    int(cache["buf_len"]),
+                    attn_bias=None,
+                )
+            else:
+                cache["noisy_keys"].append(noisy_key)
+                cache["noisy_values"].append(noisy_value)
+                clean_key = dec_clean_cache["keys"][layer_idx]
+                clean_value = dec_clean_cache["values"][layer_idx]
+                key_parts = [k for k in [*cache["prefix_keys"], clean_key, *cache["noisy_keys"]] if k is not None]
+                value_parts = [
+                    v for v in [*cache["prefix_values"], clean_value, *cache["noisy_values"]] if v is not None
+                ]
+                key = torch.cat(key_parts, dim=0)
+                value = torch.cat(value_parts, dim=0)
+                context_layer = _dense_attention_from_megatron_mask(query, key, value, None)
+            attention_output_with_bias = attention.linear_proj(context_layer)
 
-        with layer.bias_dropout_add_exec_handler():
-            hidden_states = layer.cross_attn_bda(layer.training, layer.config.bias_dropout_fusion)(
-                attention_output_with_bias, residual, layer.hidden_dropout
-            )
-        hidden_states = layer._forward_mlp(hidden_states)
+            with layer.bias_dropout_add_exec_handler():
+                hidden_states = bda(layer.training, layer.config.bias_dropout_fusion)(
+                    attention_output_with_bias, residual, layer.hidden_dropout
+                )
+            hidden_states = layer._forward_mlp(hidden_states)
 
-    if model.decoder.final_layernorm is not None:
+    if model.decoder.final_layernorm is not None and not isinstance(model.decoder.final_layernorm, IdentityOp):
         hidden_states = apply_module(model.decoder.final_layernorm)(hidden_states)
     return hidden_states
 
 
+# ----------------------------------------------------------------------------------------------
+# Tier 1 + Tier 3: Static BHSD KV buffers, parallel clean prefill, and CUDAGraph block-refresh runner
+# ----------------------------------------------------------------------------------------------
+
+
+def _embed_with_position_ids(model, input_ids: torch.Tensor, pos_ids_1d: torch.Tensor) -> torch.Tensor:
+    embedded = model.embedding(
+        input_ids=input_ids,
+        position_ids=pos_ids_1d.unsqueeze(0).expand_as(input_ids),
+    )
+    return model._apply_mask_embedding(embedded, input_ids)
+
+
+def _fuse_noisy_hidden_with_pos_ids(
+    model,
+    encoder_hidden: torch.Tensor,
+    prev_input_ids: torch.Tensor,
+    prev_is_null: torch.Tensor,
+    pos_ids_1d: torch.Tensor,
+) -> torch.Tensor:
+    prev_embed = _embed_with_position_ids(model, prev_input_ids, pos_ids_1d)
+    return model._fuse_noisy_hidden_from_embed(encoder_hidden, prev_embed, prev_is_null)
+
+
+def _build_causal_additive_bias(
+    *,
+    chunk_start: int,
+    chunk_len: int,
+    total_keys: int,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    """Additive SDPA mask [1, 1, chunk_len, total_keys] (0.0 allowed, -inf masked) for causal offset."""
+    mask = _build_causal_prefill_mask(
+        chunk_start=chunk_start,
+        chunk_len=chunk_len,
+        total_keys=total_keys,
+        device=device,
+    )
+    bias = torch.zeros(mask.shape, dtype=dtype, device=device)
+    return bias.masked_fill(mask, float("-inf"))
+
+
+def _write_kv_bhsd(
+    k_bufs: list[torch.Tensor | None],
+    v_bufs: list[torch.Tensor | None],
+    layer_idx: int,
+    key_sbhd: torch.Tensor,
+    value_sbhd: torch.Tensor,
+    *,
+    start: int,
+    capacity: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Write [S_new, B, H_kv, D] into zero-initialized static [B, H_kv, capacity, D] BHSD buffers."""
+    s_new, bsz, n_heads, head_dim = key_sbhd.shape
+    k_buf = k_bufs[layer_idx]
+    v_buf = v_bufs[layer_idx]
+    if k_buf is None or k_buf.size(2) < start + s_new or k_buf.size(0) != bsz:
+        new_cap = max(int(capacity), start + s_new)
+        new_k = torch.zeros((bsz, n_heads, new_cap, head_dim), dtype=key_sbhd.dtype, device=key_sbhd.device)
+        new_v = torch.zeros_like(new_k)
+        if k_buf is not None and start > 0 and k_buf.size(0) == bsz:
+            keep = min(start, k_buf.size(2))
+            new_k[:, :, :keep, :].copy_(k_buf[:, :, :keep, :])
+            new_v[:, :, :keep, :].copy_(v_buf[:, :, :keep, :])
+        k_buf, v_buf = new_k, new_v
+        k_bufs[layer_idx] = k_buf
+        v_bufs[layer_idx] = v_buf
+    k_buf[:, :, start : start + s_new, :].copy_(key_sbhd.permute(1, 2, 0, 3))
+    v_buf[:, :, start : start + s_new, :].copy_(value_sbhd.permute(1, 2, 0, 3))
+    return k_buf, v_buf
+
+
+def _init_block_refresh_static_caches(
+    model,
+    *,
+    max_kv_len: int,
+    is_fuse_mode: bool,
+    block_size: int,
+) -> tuple[dict, dict]:
+    enc_cache = {
+        "cached_len": 0,
+        "prefix_start_idx": 0,
+        "max_kv_len": int(max_kv_len),
+        "k_bufs": [None] * len(model.encoder.layers),
+        "v_bufs": [None] * len(model.encoder.layers),
+    }
+    dec_cache = {
+        "clean_len": 0,
+        "max_kv_len": int(max_kv_len if is_fuse_mode else max_kv_len + block_size),
+        "k_bufs": [None] * len(model.decoder.layers),
+        "v_bufs": [None] * len(model.decoder.layers),
+    }
+    return enc_cache, dec_cache
+
+
+def _reset_block_refresh_static_caches(enc_cache: dict, dec_cache: dict) -> None:
+    enc_cache["cached_len"] = 0
+    dec_cache["clean_len"] = 0
+
+
+def _self_attn_layer_bhsd(
+    model,
+    layer,
+    hidden_states: torch.Tensor,
+    *,
+    k_bufs: list[torch.Tensor | None],
+    v_bufs: list[torch.Tensor | None],
+    layer_idx: int,
+    write_start: int,
+    cur_len: int,
+    capacity: int,
+    rope: torch.Tensor | None,
+    attn_bias: torch.Tensor | None,
+    is_causal: bool = False,
+) -> torch.Tensor:
+    normed = apply_module(layer.input_layernorm)(hidden_states)
+    if isinstance(normed, tuple):
+        normed, residual = normed
+    else:
+        residual = hidden_states
+    if layer.config.fp32_residual_connection:
+        residual = residual.float()
+
+    attention = layer.self_attention
+    query, key, value = _project_self_attention_qkv(attention, normed)
+    if rope is not None:
+        query = _apply_rope(model, query, rope)
+        key = _apply_rope(model, key, rope)
+
+    k_buf, v_buf = _write_kv_bhsd(
+        k_bufs, v_bufs, layer_idx, key, value, start=write_start, capacity=capacity
+    )
+    context_layer = _sdpa_from_bhsd_cache(
+        query, k_buf, v_buf, cur_len, attn_bias=attn_bias, is_causal=is_causal
+    )
+    attention_output_with_bias = attention.linear_proj(context_layer)
+    with layer.bias_dropout_add_exec_handler():
+        hidden_states = layer.self_attn_bda(layer.training, layer.config.bias_dropout_fusion)(
+            attention_output_with_bias, residual, layer.hidden_dropout
+        )
+    return layer._forward_mlp(hidden_states)
+
+
+def _extend_block_refresh_caches_static(
+    model,
+    enc_cache: dict,
+    dec_cache: dict,
+    clean_prefix_ids: torch.Tensor,
+    *,
+    block_size: int,
+    base_rope: torch.Tensor | None,
+    prefix_start_idx: int = 0,
+    graph_runner: "_DiffARBlockRefreshCUDAGraphRunner | None" = None,
+) -> None:
+    """Single-pass parallel clean prefill into pre-allocated static BHSD encoder & decoder caches."""
+    target_len = int(clean_prefix_ids.size(1))
+    cached_len = int(enc_cache["cached_len"])
+    if target_len < cached_len or int(enc_cache.get("prefix_start_idx", 0)) != int(prefix_start_idx):
+        _reset_block_refresh_static_caches(enc_cache, dec_cache)
+        enc_cache["prefix_start_idx"] = int(prefix_start_idx)
+        cached_len = 0
+
+    delta_len = target_len - cached_len
+    if delta_len <= 0:
+        return
+    if delta_len % block_size != 0:
+        raise ValueError("block-refresh clean-cache extension expects full clean blocks.")
+
+    if delta_len == block_size and graph_runner is not None and graph_runner.has_clean_graph:
+        graph_runner.run_clean_block(clean_prefix_ids[:, cached_len:target_len], cached_len)
+        enc_cache["cached_len"] = target_len
+        dec_cache["clean_len"] = target_len
+        return
+
+    hidden_states = _embed_position_range(model, clean_prefix_ids[:, cached_len:target_len], cached_len)
+    rope = base_rope[cached_len:target_len].contiguous() if base_rope is not None else None
+    is_causal = cached_len == 0
+    attn_bias = (
+        None
+        if is_causal
+        else _build_causal_additive_bias(
+            chunk_start=cached_len,
+            chunk_len=delta_len,
+            total_keys=target_len,
+            dtype=hidden_states.dtype,
+            device=hidden_states.device,
+        )
+    )
+    enc_cap = int(enc_cache["max_kv_len"])
+    dec_cap = int(dec_cache["max_kv_len"])
+
+    with model.lora_stream_context(clean_len=delta_len):
+        for layer_idx, layer in enumerate(model.encoder.layers):
+            hidden_states = _self_attn_layer_bhsd(
+                model,
+                layer,
+                hidden_states,
+                k_bufs=enc_cache["k_bufs"],
+                v_bufs=enc_cache["v_bufs"],
+                layer_idx=layer_idx,
+                write_start=cached_len,
+                cur_len=target_len,
+                capacity=enc_cap,
+                rope=rope,
+                attn_bias=attn_bias,
+                is_causal=is_causal,
+            )
+        if model.encoder.final_layernorm is not None and not isinstance(
+            model.encoder.final_layernorm, IdentityOp
+        ):
+            hidden_states = apply_module(model.encoder.final_layernorm)(hidden_states)
+
+        use_self_attn = model.diffar_config.decoder_conditioning in SELF_ATTN_DECODER_MODES
+        for layer_idx, layer in enumerate(model.decoder.layers):
+            if use_self_attn:
+                hidden_states = _self_attn_layer_bhsd(
+                    model,
+                    layer,
+                    hidden_states,
+                    k_bufs=dec_cache["k_bufs"],
+                    v_bufs=dec_cache["v_bufs"],
+                    layer_idx=layer_idx,
+                    write_start=cached_len,
+                    cur_len=target_len,
+                    capacity=dec_cap,
+                    rope=rope,
+                    attn_bias=attn_bias,
+                    is_causal=is_causal,
+                )
+            else:
+                normed = apply_module(layer.input_layernorm)(hidden_states)
+                if isinstance(normed, tuple):
+                    normed, residual = normed
+                else:
+                    residual = hidden_states
+                if layer.config.fp32_residual_connection:
+                    residual = residual.float()
+                attention = layer.cross_attention
+                query = _project_cross_attention_q(attention, normed)
+                key, value = _project_cross_attention_kv(attention, normed)
+                if rope is not None:
+                    query = _apply_rope(model, query, rope)
+                    key = _apply_rope(model, key, rope)
+                k_buf, v_buf = _write_kv_bhsd(
+                    dec_cache["k_bufs"],
+                    dec_cache["v_bufs"],
+                    layer_idx,
+                    key,
+                    value,
+                    start=cached_len,
+                    capacity=dec_cap,
+                )
+                context_layer = _sdpa_from_bhsd_cache(
+                    query, k_buf, v_buf, target_len, attn_bias=attn_bias, is_causal=is_causal
+                )
+                attention_output_with_bias = attention.linear_proj(context_layer)
+                with layer.bias_dropout_add_exec_handler():
+                    hidden_states = layer.cross_attn_bda(
+                        layer.training, layer.config.bias_dropout_fusion
+                    )(attention_output_with_bias, residual, layer.hidden_dropout)
+                hidden_states = layer._forward_mlp(hidden_states)
+
+    enc_cache["cached_len"] = target_len
+    dec_cache["clean_len"] = target_len
+
+
+def _encode_noisy_block_static(
+    model,
+    enc_cache: dict,
+    noisy_block_ids: torch.Tensor,
+    *,
+    block_start: int,
+    base_rope: torch.Tensor | None,
+    graph_runner: "_DiffARBlockRefreshCUDAGraphRunner | None" = None,
+) -> torch.Tensor:
+    """Zero-copy noisy block encoding writing directly into static BHSD encoder buffers."""
+    if graph_runner is not None and graph_runner.has_noisy_enc_graph:
+        return graph_runner.run_noisy_encoder(noisy_block_ids, block_start)
+
+    block_size = int(noisy_block_ids.size(1))
+    hidden_states = _embed_position_range(model, noisy_block_ids, block_start)
+    rope = base_rope[block_start : block_start + block_size].contiguous() if base_rope is not None else None
+    cur_len = block_start + block_size
+    enc_cap = int(enc_cache["max_kv_len"])
+    with model.lora_stream_context(clean_len=0):
+        for layer_idx, layer in enumerate(model.encoder.layers):
+            hidden_states = _self_attn_layer_bhsd(
+                model,
+                layer,
+                hidden_states,
+                k_bufs=enc_cache["k_bufs"],
+                v_bufs=enc_cache["v_bufs"],
+                layer_idx=layer_idx,
+                write_start=block_start,
+                cur_len=cur_len,
+                capacity=enc_cap,
+                rope=rope,
+                attn_bias=None,
+                is_causal=False,
+            )
+    if model.encoder.final_layernorm is not None and not isinstance(
+        model.encoder.final_layernorm, IdentityOp
+    ):
+        hidden_states = apply_module(model.encoder.final_layernorm)(hidden_states)
+    return hidden_states
+
+
+def _decode_one_fuse_token_static(
+    model,
+    hidden_states: torch.Tensor,
+    *,
+    position: int,
+    dec_cache: dict,
+    base_rope: torch.Tensor | None,
+) -> torch.Tensor:
+    """Zero-copy 1-token fuse+cs+ar decoder step writing directly into static BHSD decoder buffers."""
+    rope = base_rope[position : position + 1] if base_rope is not None else None
+    dec_cap = int(dec_cache["max_kv_len"])
+    with model.lora_stream_context(clean_len=0):
+        for layer_idx, layer in enumerate(model.decoder.layers):
+            hidden_states = _self_attn_layer_bhsd(
+                model,
+                layer,
+                hidden_states,
+                k_bufs=dec_cache["k_bufs"],
+                v_bufs=dec_cache["v_bufs"],
+                layer_idx=layer_idx,
+                write_start=position,
+                cur_len=position + 1,
+                capacity=dec_cap,
+                rope=rope,
+                attn_bias=None,
+                is_causal=False,
+            )
+    if model.decoder.final_layernorm is not None and not isinstance(
+        model.decoder.final_layernorm, IdentityOp
+    ):
+        hidden_states = apply_module(model.decoder.final_layernorm)(hidden_states)
+    return hidden_states
+
+
+def _rebuild_noisy_kv_stride_static(
+    model,
+    noisy_decoder_input: torch.Tensor,
+    *,
+    offset: int,
+    block_start: int,
+    dec_cache: dict,
+    base_rope: torch.Tensor | None,
+) -> None:
+    """Zero-copy stride rebuild for fuse+cs+ar directly inside static BHSD decoder buffers."""
+    n = int(noisy_decoder_input.size(0))
+    if n != offset:
+        raise ValueError(f"refresh rebuild expected {offset} positions, got {n}")
+    rope = base_rope[block_start : block_start + n].contiguous() if base_rope is not None else None
+    attn_bias = _build_causal_additive_bias(
+        chunk_start=block_start,
+        chunk_len=n,
+        total_keys=block_start + n,
+        dtype=noisy_decoder_input.dtype,
+        device=noisy_decoder_input.device,
+    )
+    dec_cap = int(dec_cache["max_kv_len"])
+    hidden_states = noisy_decoder_input
+    with model.lora_stream_context(clean_len=0):
+        for layer_idx, layer in enumerate(model.decoder.layers):
+            hidden_states = _self_attn_layer_bhsd(
+                model,
+                layer,
+                hidden_states,
+                k_bufs=dec_cache["k_bufs"],
+                v_bufs=dec_cache["v_bufs"],
+                layer_idx=layer_idx,
+                write_start=block_start,
+                cur_len=block_start + n,
+                capacity=dec_cap,
+                rope=rope,
+                attn_bias=attn_bias,
+                is_causal=False,
+            )
+
+
+def _init_prefix_per_block_buffers_from_static(
+    dec_clean_cache: dict,
+    *,
+    num_layers: int,
+    block_size: int,
+    keep_prefix_lists: bool,
+) -> list[dict]:
+    """Per-block scratch buffers for legacy prefix+cs+ar (cross-attention) from static BHSD clean cache."""
+    clean_len = int(dec_clean_cache["clean_len"])
+    cap = clean_len + 2 * int(block_size)
+    layer_caches = []
+    for layer_idx in range(num_layers):
+        ck = dec_clean_cache["k_bufs"][layer_idx]
+        cv = dec_clean_cache["v_bufs"][layer_idx]
+        entry = {
+            "prefix_keys": [],
+            "prefix_values": [],
+            "noisy_keys": [],
+            "noisy_values": [],
+            "clean_len": clean_len,
+            "buf_capacity": cap,
+            "buf_len": 0,
+            "k_buf": None,
+            "v_buf": None,
+            "keep_prefix_lists": keep_prefix_lists,
+        }
+        if ck is not None and clean_len > 0:
+            bsz, n_heads, _, head_dim = ck.shape
+            kb = torch.zeros((bsz, n_heads, cap, head_dim), dtype=ck.dtype, device=ck.device)
+            vb = torch.zeros_like(kb)
+            kb[:, :, :clean_len, :].copy_(ck[:, :, :clean_len, :])
+            vb[:, :, :clean_len, :].copy_(cv[:, :, :clean_len, :])
+            entry["k_buf"] = kb
+            entry["v_buf"] = vb
+            entry["buf_len"] = clean_len
+        layer_caches.append(entry)
+    return layer_caches
+
+
+class _DiffARBlockRefreshCUDAGraphRunner:
+    """Captures and replays static-shape CUDA graphs for DiffAR fuse+cs+ar inference:
+    (1) 1-token decoder step (fuse + 5L decoder + final norm + lm_head [+ greedy argmax]),
+    (2) S-token noisy encoder block step (embed + 31L encoder [+ final norm]),
+    (3) S-token clean commit block step (embed + 31L clean encoder + 5L clean decoder).
+
+    All three graphs share one memory pool and the same static zero-initialized BHSD KV buffers
+    as the parallel prompt prefill path (zero copies between prefill and graph replays).
+    """
+
+    def __init__(
+        self,
+        model,
+        *,
+        batch_size: int,
+        block_size: int,
+        cap: int,
+        dtype: torch.dtype,
+        device: torch.device,
+        greedy_in_graph: bool,
+        valid_vocab_size: int,
+    ) -> None:
+        self.model = model
+        self.batch_size = int(batch_size)
+        self.block_size = int(block_size)
+        self.cap = int(cap)
+        self.dtype = dtype
+        self.device = device
+        self.greedy_in_graph = bool(greedy_in_graph)
+        self.valid_vocab_size = int(valid_vocab_size)
+        self.has_clean_graph = False
+        self.has_noisy_enc_graph = False
+
+        enc_attn0 = model.encoder.layers[0].self_attention
+        dec_attn0 = model.decoder.layers[0].self_attention
+        h_kv_enc = int(enc_attn0.num_query_groups_per_partition)
+        d_enc = int(enc_attn0.hidden_size_per_attention_head)
+        h_kv_dec = int(dec_attn0.num_query_groups_per_partition)
+        d_dec = int(dec_attn0.hidden_size_per_attention_head)
+        hidden_size = int(model.config.hidden_size)
+
+        self.enc_k_bufs = [
+            torch.zeros((self.batch_size, h_kv_enc, self.cap, d_enc), dtype=dtype, device=device)
+            for _ in range(len(model.encoder.layers))
+        ]
+        self.enc_v_bufs = [
+            torch.zeros((self.batch_size, h_kv_enc, self.cap, d_enc), dtype=dtype, device=device)
+            for _ in range(len(model.encoder.layers))
+        ]
+        self.dec_k_bufs = [
+            torch.zeros((self.batch_size, h_kv_dec, self.cap, d_dec), dtype=dtype, device=device)
+            for _ in range(len(model.decoder.layers))
+        ]
+        self.dec_v_bufs = [
+            torch.zeros((self.batch_size, h_kv_dec, self.cap, d_dec), dtype=dtype, device=device)
+            for _ in range(len(model.decoder.layers))
+        ]
+
+        self.base_rope = model._rope(self.cap).contiguous()
+        self.pos_arange = torch.arange(self.cap, dtype=torch.long, device=device)
+        idx = self.pos_arange
+        upper = idx.unsqueeze(0) > idx.unsqueeze(1)  # [cap, cap]
+        self.add_tril = torch.zeros((self.cap, self.cap), dtype=dtype, device=device).masked_fill(
+            upper, float("-inf")
+        )
+
+        # Static graph I/O buffers
+        self.dec_enc_h_in = torch.zeros((1, self.batch_size, hidden_size), dtype=dtype, device=device)
+        self.dec_prev_tok_in = torch.zeros((self.batch_size, 1), dtype=torch.long, device=device)
+        self.dec_is_null_in = torch.zeros((self.batch_size, 1), dtype=torch.bool, device=device)
+        self.dec_pos_in = torch.zeros((1,), dtype=torch.long, device=device)
+        self.dec_mask_in = torch.zeros((1, 1, 1, self.cap), dtype=dtype, device=device)
+
+        self.noisy_ids_in = torch.zeros((self.batch_size, self.block_size), dtype=torch.long, device=device)
+        self.noisy_pos_in = torch.arange(self.block_size, dtype=torch.long, device=device)
+        self.noisy_mask_in = torch.zeros((1, 1, 1, self.cap), dtype=dtype, device=device)
+
+        self.clean_ids_in = torch.zeros((self.batch_size, self.block_size), dtype=torch.long, device=device)
+        self.clean_pos_in = torch.arange(self.block_size, dtype=torch.long, device=device)
+        self.clean_mask_in = torch.zeros((1, 1, self.block_size, self.cap), dtype=dtype, device=device)
+
+        self.dec_mask_in[0, 0, 0].copy_(self.add_tril[0])
+        self.noisy_mask_in[0, 0, 0].copy_(self.add_tril[self.block_size - 1])
+        self.clean_mask_in[0, 0].copy_(self.add_tril[: self.block_size])
+
+        self._pool = torch.cuda.graph_pool_handle()
+        self._capture_all()
+
+    def _run_layer_in_graph(
+        self,
+        layer,
+        hidden_states: torch.Tensor,
+        k_buf: torch.Tensor,
+        v_buf: torch.Tensor,
+        pos_in: torch.Tensor,
+        rope: torch.Tensor,
+        mask_in: torch.Tensor,
+    ) -> torch.Tensor:
+        normed = apply_module(layer.input_layernorm)(hidden_states)
+        if isinstance(normed, tuple):
+            normed, residual = normed
+        else:
+            residual = hidden_states
+        attention = layer.self_attention
+        query, key, value = _project_self_attention_qkv(attention, normed)
+        query = _apply_rope(self.model, query, rope)
+        key = _apply_rope(self.model, key, rope)
+        k_buf.index_copy_(2, pos_in, key.permute(1, 2, 0, 3))
+        v_buf.index_copy_(2, pos_in, value.permute(1, 2, 0, 3))
+        context_layer = _sdpa_from_bhsd_cache(query, k_buf, v_buf, None, attn_bias=mask_in)
+        attention_output_with_bias = attention.linear_proj(context_layer)
+        with layer.bias_dropout_add_exec_handler():
+            hidden_states = layer.self_attn_bda(layer.training, layer.config.bias_dropout_fusion)(
+                attention_output_with_bias, residual, layer.hidden_dropout
+            )
+        return layer._forward_mlp(hidden_states)
+
+    def _decoder_step_body(self) -> torch.Tensor:
+        h = _fuse_noisy_hidden_with_pos_ids(
+            self.model,
+            self.dec_enc_h_in,
+            self.dec_prev_tok_in,
+            self.dec_is_null_in,
+            self.dec_pos_in,
+        )
+        rope = self.base_rope.index_select(0, self.dec_pos_in)
+        with self.model.lora_stream_context(clean_len=0):
+            for idx, layer in enumerate(self.model.decoder.layers):
+                h = self._run_layer_in_graph(
+                    layer,
+                    h,
+                    self.dec_k_bufs[idx],
+                    self.dec_v_bufs[idx],
+                    self.dec_pos_in,
+                    rope,
+                    self.dec_mask_in,
+                )
+        if self.model.decoder.final_layernorm is not None and not isinstance(
+            self.model.decoder.final_layernorm, IdentityOp
+        ):
+            h = apply_module(self.model.decoder.final_layernorm)(h)
+        step_logits = _cached_diffar_step_logits(self.model, h)[:, -1, :]
+        if self.greedy_in_graph:
+            return torch.argmax(step_logits[:, : self.valid_vocab_size], dim=-1, keepdim=True)
+        return step_logits
+
+    def _noisy_enc_body(self) -> torch.Tensor:
+        h = _embed_with_position_ids(self.model, self.noisy_ids_in, self.noisy_pos_in)
+        rope = self.base_rope.index_select(0, self.noisy_pos_in)
+        with self.model.lora_stream_context(clean_len=0):
+            for idx, layer in enumerate(self.model.encoder.layers):
+                h = self._run_layer_in_graph(
+                    layer,
+                    h,
+                    self.enc_k_bufs[idx],
+                    self.enc_v_bufs[idx],
+                    self.noisy_pos_in,
+                    rope,
+                    self.noisy_mask_in,
+                )
+        if self.model.encoder.final_layernorm is not None and not isinstance(
+            self.model.encoder.final_layernorm, IdentityOp
+        ):
+            h = apply_module(self.model.encoder.final_layernorm)(h)
+        return h
+
+    def _clean_block_body(self) -> None:
+        h = _embed_with_position_ids(self.model, self.clean_ids_in, self.clean_pos_in)
+        rope = self.base_rope.index_select(0, self.clean_pos_in)
+        with self.model.lora_stream_context(clean_len=self.block_size):
+            for idx, layer in enumerate(self.model.encoder.layers):
+                h = self._run_layer_in_graph(
+                    layer,
+                    h,
+                    self.enc_k_bufs[idx],
+                    self.enc_v_bufs[idx],
+                    self.clean_pos_in,
+                    rope,
+                    self.clean_mask_in,
+                )
+            if self.model.encoder.final_layernorm is not None and not isinstance(
+                self.model.encoder.final_layernorm, IdentityOp
+            ):
+                h = apply_module(self.model.encoder.final_layernorm)(h)
+            for idx, layer in enumerate(self.model.decoder.layers):
+                h = self._run_layer_in_graph(
+                    layer,
+                    h,
+                    self.dec_k_bufs[idx],
+                    self.dec_v_bufs[idx],
+                    self.clean_pos_in,
+                    rope,
+                    self.clean_mask_in,
+                )
+
+    def _capture_all(self) -> None:
+        stream = torch.cuda.Stream(device=self.device)
+        stream.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(stream):
+            for _ in range(3):
+                _ = self._clean_block_body()
+                _ = self._noisy_enc_body()
+                _ = self._decoder_step_body()
+        torch.cuda.current_stream(self.device).wait_stream(stream)
+
+        self.clean_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.clean_graph, pool=self._pool):
+            self._clean_block_body()
+        self.has_clean_graph = True
+
+        self.noisy_enc_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.noisy_enc_graph, pool=self._pool):
+            self.noisy_enc_out = self._noisy_enc_body()
+        self.has_noisy_enc_graph = True
+
+        self.dec_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.dec_graph, pool=self._pool):
+            self.dec_out = self._decoder_step_body()
+
+        self.zero_kv_buffers()
+
+    def zero_kv_buffers(self) -> None:
+        for buf in (*self.enc_k_bufs, *self.enc_v_bufs, *self.dec_k_bufs, *self.dec_v_bufs):
+            buf.zero_()
+
+    def run_clean_block(self, clean_ids: torch.Tensor, start: int) -> None:
+        self.clean_ids_in.copy_(clean_ids)
+        self.clean_pos_in.copy_(self.pos_arange[start : start + self.block_size])
+        self.clean_mask_in[0, 0].copy_(self.add_tril[start : start + self.block_size])
+        self.clean_graph.replay()
+
+    def run_noisy_encoder(self, noisy_ids: torch.Tensor, block_start: int) -> torch.Tensor:
+        self.noisy_ids_in.copy_(noisy_ids)
+        self.noisy_pos_in.copy_(self.pos_arange[block_start : block_start + self.block_size])
+        self.noisy_mask_in[0, 0, 0].copy_(self.add_tril[block_start + self.block_size - 1])
+        self.noisy_enc_graph.replay()
+        return self.noisy_enc_out
+
+    def run_decoder_step(
+        self,
+        enc_h_step: torch.Tensor,
+        prev_tok: torch.Tensor,
+        is_null: torch.Tensor,
+        position: int,
+    ) -> torch.Tensor:
+        self.dec_enc_h_in.copy_(enc_h_step)
+        self.dec_prev_tok_in.copy_(prev_tok)
+        self.dec_is_null_in.copy_(is_null)
+        self.dec_pos_in.copy_(self.pos_arange[position : position + 1])
+        self.dec_mask_in[0, 0, 0].copy_(self.add_tril[position])
+        self.dec_graph.replay()
+        return self.dec_out
+
+
+def clear_diffar_cuda_graph_cache(model) -> None:
+    """Release any cached CUDAGraph runners attached to a DiffARModel."""
+    cache = getattr(model, "_diffar_cuda_graph_cache", None)
+    if isinstance(cache, dict):
+        cache.clear()
+
+
+def _maybe_get_cuda_graph_runner(
+    model,
+    args,
+    tokenizer,
+    *,
+    batch_size: int,
+    block_size: int,
+    max_kv_len: int,
+    seq_length: int,
+    device: torch.device,
+    is_fuse_mode: bool,
+) -> tuple[_DiffARBlockRefreshCUDAGraphRunner | None, int | None]:
+    if not bool(getattr(args, "sample_use_cuda_graph", True)):
+        return None, None
+    if device.type != "cuda" or not is_fuse_mode or model.training:
+        return None, None
+    if model.position_embedding_type != "rope":
+        return None, None
+    if getattr(model.config, "multi_latent_attention", False):
+        return None, None
+    if getattr(model.config, "fp32_residual_connection", False):
+        return None, None
+    if parallel_state.get_tensor_model_parallel_world_size() != 1:
+        return None, None
+    if not hasattr(model.encoder.layers[0].self_attention, "num_query_groups_per_partition"):
+        return None, None
+
+    weight = model.shared_embedding_or_output_weight()
+    dtype = weight.dtype
+    vocab_dim = int(weight.size(0))
+    valid_vocab_size = _infer_valid_vocab_size(args, tokenizer, vocab_dim)
+    greedy_in_graph = (
+        float(args.sample_temperature) == 0.0
+        and _sample_token_synced is _DEFAULT_SAMPLE_TOKEN_SYNCED
+    )
+    cap = min(int(seq_length), max(int(block_size), ((int(max_kv_len) + 255) // 256) * 256))
+    if cap % block_size != 0:
+        cap = min(int(seq_length), ((cap + block_size - 1) // block_size) * block_size)
+
+    cache = getattr(model, "_diffar_cuda_graph_cache", None)
+    if cache is None:
+        cache = {}
+        model._diffar_cuda_graph_cache = cache
+
+    key = (
+        device.index,
+        dtype,
+        int(batch_size),
+        int(block_size),
+        int(cap),
+        bool(greedy_in_graph),
+        int(valid_vocab_size) if greedy_in_graph else 0,
+    )
+    runner = cache.get(key)
+    if runner is None:
+        if len(cache) >= 2:
+            cache.clear()
+            torch.cuda.empty_cache()
+        runner = _DiffARBlockRefreshCUDAGraphRunner(
+            model,
+            batch_size=batch_size,
+            block_size=block_size,
+            cap=cap,
+            dtype=dtype,
+            device=device,
+            greedy_in_graph=greedy_in_graph,
+            valid_vocab_size=valid_vocab_size,
+        )
+        cache[key] = runner
+    return runner, valid_vocab_size
+
+
 @torch.inference_mode()
-def generate_block_refresh_cached(model, prompt: torch.Tensor, tokenizer, args) -> torch.Tensor:
+def generate_block_refresh_cached(model, prompt: torch.Tensor, tokenizer, args, stop_callback=None) -> torch.Tensor:
     """KV-cached generation for prefix+cs+ar (Prefix+CS+AR).
 
     Semantically mirrors sample_diffar_megatron.generate_diffar run with
     --sample-use-kv-cache off, encoder_refresh=block: identical token stream up
     to floating-point reduction order in attention.
     """
-    if args.diffar_decoder_conditioning != BLOCK_REFRESH_CONDITIONING:
+    if args.diffar_decoder_conditioning not in BLOCK_REFRESH_CONDITIONINGS:
         raise ValueError(
-            "generate_block_refresh_cached requires "
-            f"--diffar-decoder-conditioning {BLOCK_REFRESH_CONDITIONING}, got "
-            f"{args.diffar_decoder_conditioning!r}."
+            "generate_block_refresh_cached requires --diffar-decoder-conditioning in "
+            f"{sorted(BLOCK_REFRESH_CONDITIONINGS)}, got {args.diffar_decoder_conditioning!r}."
         )
     if args.diffar_clean_compression != "none":
         raise ValueError("generate_block_refresh_cached requires --diffar-clean-compression none.")
@@ -2377,6 +3352,8 @@ def generate_block_refresh_cached(model, prompt: torch.Tensor, tokenizer, args) 
     if getattr(model.config, "multi_latent_attention", False):
         raise ValueError("DiffAR block-refresh KV-cache generation does not support MLA yet.")
 
+    is_fuse_mode = args.diffar_decoder_conditioning in FUSE_CONDITIONING_MODES
+    eod_token_id = int(getattr(model.diffar_config, "eod_token_id", -1))
     block_size = int(args.diffar_block_size)
     mask_token_id = int(args.diffar_mask_token_id)
     max_new_tokens = int(args.sample_max_new_tokens)
@@ -2403,63 +3380,155 @@ def generate_block_refresh_cached(model, prompt: torch.Tensor, tokenizer, args) 
     valid_vocab_size = None
     emitted_new_tokens = 0
     stop_now = False
-    encoder_cache = _init_diffar_encoder_cache(model)
-    dec_clean_cache = _init_block_refresh_decoder_clean_cache(model)
+    max_kv_len = min(seq_length, max(block_size, ((initial_curr_len // block_size) + n_blocks) * block_size))
+    graph_runner, graph_valid_vocab = _maybe_get_cuda_graph_runner(
+        model,
+        args,
+        tokenizer,
+        batch_size=batch_size,
+        block_size=block_size,
+        max_kv_len=max_kv_len,
+        seq_length=seq_length,
+        device=device,
+        is_fuse_mode=is_fuse_mode,
+    )
+    if graph_runner is not None:
+        valid_vocab_size = graph_valid_vocab
+        encoder_cache = {
+            "cached_len": 0,
+            "prefix_start_idx": 0,
+            "max_kv_len": graph_runner.cap,
+            "k_bufs": graph_runner.enc_k_bufs,
+            "v_bufs": graph_runner.enc_v_bufs,
+        }
+        dec_clean_cache = {
+            "clean_len": 0,
+            "max_kv_len": graph_runner.cap,
+            "k_bufs": graph_runner.dec_k_bufs,
+            "v_bufs": graph_runner.dec_v_bufs,
+        }
+        base_rope = graph_runner.base_rope
+    else:
+        encoder_cache, dec_clean_cache = _init_block_refresh_static_caches(
+            model, max_kv_len=max_kv_len, is_fuse_mode=is_fuse_mode, block_size=block_size
+        )
+        base_rope = (
+            model._rope(max_kv_len).contiguous()
+            if model.position_embedding_type == "rope"
+            else None
+        )
+
+    noisy_block = torch.empty((batch_size, block_size), dtype=torch.long, device=device)
+    finished = (
+        torch.zeros((batch_size,), dtype=torch.bool, device=device)
+        if stop_eos_id is not None
+        else None
+    )
 
     for _ in range(n_blocks):
+        prefix_start_idx = max(0, int(out.size(1)) - max_prefix_len) if max_prefix_len > 0 else int(out.size(1))
         x0 = out[:, -max_prefix_len:] if max_prefix_len > 0 else out[:, :0]
         curr_len = x0.size(1)
         aligned_len = (curr_len // block_size) * block_size
         residual = curr_len - aligned_len
         block_start = aligned_len
 
-        # 1) extend encoder clean cache + decoder clean-stream KV cache.
-        _extend_block_refresh_caches(
+        # 1) extend encoder clean cache + decoder clean-stream KV cache (parallel prefill / CUDAGraph commit).
+        _extend_block_refresh_caches_static(
             model,
             encoder_cache,
             dec_clean_cache,
             x0[:, :aligned_len],
             block_size=block_size,
+            base_rope=base_rope,
+            prefix_start_idx=prefix_start_idx,
+            graph_runner=graph_runner,
         )
 
         # 2) encode the noisy block once (residual tokens + MASKs).
-        noisy_block = torch.full(
-            (batch_size, block_size), mask_token_id, dtype=torch.long, device=device
-        )
+        noisy_block.fill_(mask_token_id)
         if residual > 0:
-            noisy_block[:, :residual] = x0[:, aligned_len:curr_len]
-        noisy_encoder_hidden = _encode_noisy_block_block_refresh(
+            noisy_block[:, :residual].copy_(x0[:, aligned_len:curr_len])
+        noisy_encoder_hidden = _encode_noisy_block_static(
             model,
             encoder_cache,
             noisy_block,
             block_start=block_start,
+            base_rope=base_rope,
+            graph_runner=graph_runner,
         )
 
-        # 3) per-block decoder caches: pre-allocated [B, H_kv, clean_len + 2*S, D] SDPA buffers.
-        base_rope = (
-            model._rope(block_start + block_size)
-            if model.position_embedding_type == "rope"
-            else None
-        )
-        layer_caches = _init_block_refresh_per_block_buffers(
-            dec_clean_cache,
-            num_layers=len(model.decoder.layers),
-            block_size=block_size,
-            keep_prefix_lists=False,
+        # 3) legacy per-block buffers only for prefix+cs+ar; fuse+cs+ar uses dec_clean_cache directly.
+        layer_caches = (
+            None
+            if is_fuse_mode
+            else _init_prefix_per_block_buffers_from_static(
+                dec_clean_cache,
+                num_layers=len(model.decoder.layers),
+                block_size=block_size,
+                keep_prefix_lists=False,
+            )
         )
 
         block_tokens = []
+        prev_emitted: torch.Tensor | None = None
         for offset in range(block_size):
             position = block_start + offset
             hidden_states = noisy_encoder_hidden[offset : offset + 1]
-            decoded = _decode_one_block_refresh_token_cached(
-                model,
-                hidden_states,
-                position=position,
-                layer_caches=layer_caches,
-                dec_clean_cache=dec_clean_cache,
-                base_rope=base_rope,
-            )
+            if is_fuse_mode:
+                prev_tok, is_null = _fuse_step_prev_and_null(
+                    x0,
+                    prev_emitted,
+                    block_start=block_start,
+                    offset=offset,
+                    batch_size=batch_size,
+                    device=device,
+                    eod_token_id=eod_token_id,
+                )
+                if graph_runner is not None:
+                    graph_out = graph_runner.run_decoder_step(hidden_states, prev_tok, is_null, position)
+                    if offset < residual:
+                        token = x0[:, aligned_len + offset : aligned_len + offset + 1]
+                    else:
+                        if graph_runner.greedy_in_graph:
+                            token = graph_out.clone()
+                        else:
+                            if valid_vocab_size is None:
+                                valid_vocab_size = _infer_valid_vocab_size(
+                                    args, tokenizer, graph_out.size(-1)
+                                )
+                            token = _sample_token_synced(graph_out, generator, args, valid_vocab_size)
+                        token, hit_eos = _update_eos_finished(token, finished, stop_eos_id)
+                        block_tokens.append(token)
+                        emitted_new_tokens += 1
+                        if emitted_new_tokens >= max_new_tokens or hit_eos:
+                            stop_now = True
+                            break
+                    prev_emitted = token
+                    continue
+
+                hidden_states = model._fuse_noisy_hidden(
+                    hidden_states,
+                    prev_tok,
+                    prev_is_null=is_null,
+                    noisy_position_offset=position,
+                )
+                decoded = _decode_one_fuse_token_static(
+                    model,
+                    hidden_states,
+                    position=position,
+                    dec_cache=dec_clean_cache,
+                    base_rope=base_rope,
+                )
+            else:
+                decoded = _decode_one_block_refresh_token_cached(
+                    model,
+                    hidden_states,
+                    position=position,
+                    layer_caches=layer_caches,
+                    dec_clean_cache=dec_clean_cache,
+                    base_rope=base_rope,
+                )
 
             if offset < residual:
                 token = x0[:, aligned_len + offset : aligned_len + offset + 1]
@@ -2471,28 +3540,32 @@ def generate_block_refresh_cached(model, prompt: torch.Tensor, tokenizer, args) 
                         args, tokenizer, step_logits.size(-1)
                     )
                 token = _sample_token_synced(step_logits, generator, args, valid_vocab_size)
+                token, hit_eos = _update_eos_finished(token, finished, stop_eos_id)
                 block_tokens.append(token)
                 emitted_new_tokens += 1
-                hit_eos = (
-                    stop_eos_id is not None
-                    and batch_size == 1
-                    and int(token[0, 0].item()) == stop_eos_id
-                )
                 if emitted_new_tokens >= max_new_tokens or hit_eos:
                     stop_now = True
                     break
 
-            _append_prefix_token_to_decoder_cache(
-                model,
-                layer_caches,
-                token,
-                position=position,
-                base_rope=base_rope,
-            )
+            prev_emitted = token
+            if not is_fuse_mode:
+                _append_prefix_token_to_decoder_cache(
+                    model,
+                    layer_caches,
+                    token,
+                    position=position,
+                    base_rope=base_rope,
+                )
 
         if block_tokens:
             out = torch.cat([out, torch.cat(block_tokens, dim=1)], dim=1)
         if stop_now:
+            break
+        if (
+            stop_callback is not None
+            and batch_size == 1
+            and stop_callback(out[0, prompt.size(1) :])
+        ):
             break
 
     return out[:, : prompt.size(1) + max_new_tokens]
@@ -2503,7 +3576,7 @@ _PRINTED = False  # one-shot stride statistics line
 
 def _rebuild_noisy_kv_stride(
     model,
-    noisy_encoder_hidden: torch.Tensor,
+    noisy_decoder_input: torch.Tensor,
     *,
     offset: int,
     block_start: int,
@@ -2511,105 +3584,132 @@ def _rebuild_noisy_kv_stride(
     dec_clean_cache: dict,
     base_rope: torch.Tensor | None,
 ) -> None:
-    """Re-derive the noisy-stream K/V of block positions [0, offset) from refreshed encoder states.
-
-    Chunked prefill through the decoder: query i (block offset) attends the prefix-token keys j < i
-    (one per processed position, so there are exactly `offset` of them), every clean-stream key and the
-    noisy keys q <= i.  Same per-layer layout as _decode_one_block_refresh_token_cached
-    ([prefix | clean | noisy]); the per-layer noisy lists are replaced by one chunk tensor so the
-    following single-token steps keep appending to them.
-    """
-    n = noisy_encoder_hidden.size(0)
+    """Re-derive the noisy-stream K/V of block positions [0, offset) from refreshed decoder inputs."""
+    n = noisy_decoder_input.size(0)
     if n != offset:
         raise ValueError(f"refresh rebuild expected {offset} positions, got {n}")
-    device = noisy_encoder_hidden.device
+    is_fuse_mode = model.diffar_config.decoder_conditioning in FUSE_CONDITIONING_MODES
+    use_self_attn = model.diffar_config.decoder_conditioning in SELF_ATTN_DECODER_MODES
+    device = noisy_decoder_input.device
     rope = base_rope[block_start : block_start + n].contiguous() if base_rope is not None else None
     q_pos = torch.arange(n, device=device).unsqueeze(1)
-    hidden_states = noisy_encoder_hidden
-    for layer_idx, (layer, cache) in enumerate(zip(model.decoder.layers, layer_caches)):
-        normed_decoder = apply_module(layer.input_layernorm)(hidden_states)
-        if isinstance(normed_decoder, tuple):
-            normed_decoder, residual = normed_decoder
-        else:
-            residual = hidden_states
-        if layer.config.fp32_residual_connection:
-            residual = residual.float()
+    hidden_states = noisy_decoder_input
+    with model.lora_stream_context(clean_len=0):
+        for layer_idx, (layer, cache) in enumerate(zip(model.decoder.layers, layer_caches)):
+            normed_decoder = apply_module(layer.input_layernorm)(hidden_states)
+            if isinstance(normed_decoder, tuple):
+                normed_decoder, residual = normed_decoder
+            else:
+                residual = hidden_states
+            if layer.config.fp32_residual_connection:
+                residual = residual.float()
 
-        attention = layer.cross_attention
-        query = _project_cross_attention_q(attention, normed_decoder)
-        key, value = _project_cross_attention_kv(attention, normed_decoder)
-        if rope is not None:
-            query = _apply_rope(model, query, rope)
-            key = _apply_rope(model, key, rope)
+            if use_self_attn:
+                attention = layer.self_attention
+                query, key, value = _project_self_attention_qkv(attention, normed_decoder)
+                bda = layer.self_attn_bda
+            else:
+                attention = layer.cross_attention
+                query = _project_cross_attention_q(attention, normed_decoder)
+                key, value = _project_cross_attention_kv(attention, normed_decoder)
+                bda = layer.cross_attn_bda
+            if rope is not None:
+                query = _apply_rope(model, query, rope)
+                key = _apply_rope(model, key, rope)
 
-        prefix_key = torch.cat(cache["prefix_keys"], dim=0) if cache["prefix_keys"] else None
-        prefix_value = torch.cat(cache["prefix_values"], dim=0) if cache["prefix_values"] else None
-        clean_key = dec_clean_cache["keys"][layer_idx]
-        clean_value = dec_clean_cache["values"][layer_idx]
-        if prefix_key.size(0) != n:
-            raise ValueError(
-                f"refresh rebuild: {prefix_key.size(0)} prefix keys for {n} block positions"
-            )
-        n_prefix, n_clean = n, (clean_key.size(0) if clean_key is not None else 0)
-        full_key = torch.cat([k for k in (prefix_key, clean_key, key) if k is not None], dim=0)
-        full_value = torch.cat([v for v in (prefix_value, clean_value, value) if v is not None], dim=0)
-        k_pos = torch.arange(2 * n + n_clean, device=device).unsqueeze(0)
-        allowed = (
-            ((k_pos < n_prefix) & (k_pos < q_pos))  # prefix keys strictly before the query
-            | ((k_pos >= n_prefix) & (k_pos < n_prefix + n_clean))  # every clean key
-            | ((k_pos >= n_prefix + n_clean) & ((k_pos - n_prefix - n_clean) <= q_pos))  # noisy q <= i
-        )
-        attention_mask = (~allowed).unsqueeze(0).unsqueeze(0)
-        context_layer = _dense_attention_from_megatron_mask(query, full_key, full_value, attention_mask)
-        attention_output_with_bias = attention.linear_proj(context_layer)
-        with layer.bias_dropout_add_exec_handler():
-            hidden_states = layer.cross_attn_bda(layer.training, layer.config.bias_dropout_fusion)(
-                attention_output_with_bias, residual, layer.hidden_dropout
-            )
-        hidden_states = layer._forward_mlp(hidden_states)
-        if "buf_capacity" in cache:
-            clen = int(cache["clean_len"])
-            k_buf = cache["k_buf"]
-            v_buf = cache["v_buf"]
-            if k_buf is None:
-                _, bsz, n_heads, head_dim = key.shape
-                cap = int(cache["buf_capacity"])
-                k_buf = torch.empty((bsz, n_heads, cap, head_dim), dtype=key.dtype, device=key.device)
-                v_buf = torch.empty_like(k_buf)
-                cache["k_buf"] = k_buf
-                cache["v_buf"] = v_buf
-            k_buf[:, :, clen : clen + n, :].copy_(prefix_key.permute(1, 2, 0, 3))
-            v_buf[:, :, clen : clen + n, :].copy_(prefix_value.permute(1, 2, 0, 3))
-            k_buf[:, :, clen + n : clen + 2 * n, :].copy_(key.permute(1, 2, 0, 3))
-            v_buf[:, :, clen + n : clen + 2 * n, :].copy_(value.permute(1, 2, 0, 3))
-            cache["buf_len"] = clen + 2 * n
-        else:
-            cache["noisy_keys"] = [key]
-            cache["noisy_values"] = [value]
+            clean_key = dec_clean_cache["keys"][layer_idx]
+            clean_value = dec_clean_cache["values"][layer_idx]
+            n_clean = clean_key.size(0) if clean_key is not None else 0
+            if is_fuse_mode:
+                full_key = torch.cat([k for k in (clean_key, key) if k is not None], dim=0)
+                full_value = torch.cat([v for v in (clean_value, value) if v is not None], dim=0)
+                k_pos = torch.arange(n_clean + n, device=device).unsqueeze(0)
+                allowed = (k_pos < n_clean) | ((k_pos >= n_clean) & ((k_pos - n_clean) <= q_pos))
+            else:
+                prefix_key = torch.cat(cache["prefix_keys"], dim=0) if cache["prefix_keys"] else None
+                prefix_value = torch.cat(cache["prefix_values"], dim=0) if cache["prefix_values"] else None
+                if prefix_key is None or prefix_key.size(0) != n:
+                    got = 0 if prefix_key is None else prefix_key.size(0)
+                    raise ValueError(
+                        f"refresh rebuild: {got} prefix keys for {n} block positions"
+                    )
+                n_prefix = n
+                full_key = torch.cat([k for k in (prefix_key, clean_key, key) if k is not None], dim=0)
+                full_value = torch.cat([v for v in (prefix_value, clean_value, value) if v is not None], dim=0)
+                k_pos = torch.arange(2 * n + n_clean, device=device).unsqueeze(0)
+                allowed = (
+                    ((k_pos < n_prefix) & (k_pos < q_pos))
+                    | ((k_pos >= n_prefix) & (k_pos < n_prefix + n_clean))
+                    | ((k_pos >= n_prefix + n_clean) & ((k_pos - n_prefix - n_clean) <= q_pos))
+                )
+            attention_mask = (~allowed).unsqueeze(0).unsqueeze(0)
+            context_layer = _dense_attention_from_megatron_mask(query, full_key, full_value, attention_mask)
+            attention_output_with_bias = attention.linear_proj(context_layer)
+            with layer.bias_dropout_add_exec_handler():
+                hidden_states = bda(layer.training, layer.config.bias_dropout_fusion)(
+                    attention_output_with_bias, residual, layer.hidden_dropout
+                )
+            hidden_states = layer._forward_mlp(hidden_states)
+            if "buf_capacity" in cache:
+                clen = int(cache["clean_len"])
+                k_buf = cache["k_buf"]
+                v_buf = cache["v_buf"]
+                if k_buf is None:
+                    _, bsz, n_heads, head_dim = key.shape
+                    cap = int(cache["buf_capacity"])
+                    k_buf = torch.empty((bsz, n_heads, cap, head_dim), dtype=key.dtype, device=key.device)
+                    v_buf = torch.empty_like(k_buf)
+                    cache["k_buf"] = k_buf
+                    cache["v_buf"] = v_buf
+                if is_fuse_mode:
+                    k_buf[:, :, clen : clen + n, :].copy_(key.permute(1, 2, 0, 3))
+                    v_buf[:, :, clen : clen + n, :].copy_(value.permute(1, 2, 0, 3))
+                    cache["buf_len"] = clen + n
+                else:
+                    k_buf[:, :, clen : clen + n, :].copy_(prefix_key.permute(1, 2, 0, 3))
+                    v_buf[:, :, clen : clen + n, :].copy_(prefix_value.permute(1, 2, 0, 3))
+                    k_buf[:, :, clen + n : clen + 2 * n, :].copy_(key.permute(1, 2, 0, 3))
+                    v_buf[:, :, clen + n : clen + 2 * n, :].copy_(value.permute(1, 2, 0, 3))
+                    cache["buf_len"] = clen + 2 * n
+            else:
+                cache["noisy_keys"] = [key]
+                cache["noisy_values"] = [value]
 
 
 @torch.inference_mode()
-def generate_stride(model, prompt: torch.Tensor, tokenizer, args) -> torch.Tensor:
+def generate_stride(model, prompt: torch.Tensor, tokenizer, args, stop_callback=None) -> torch.Tensor:
     """Stride-k refresh generation (see module docstring).  Steps (1) and the prefix/clean caches are the
     stock ones; only the encoder refresh inside the block loop is new."""
-    if args.diffar_decoder_conditioning != BLOCK_REFRESH_CONDITIONING:
+    if args.diffar_decoder_conditioning not in BLOCK_REFRESH_CONDITIONINGS:
         raise ValueError(
-            "generate_stride requires "
-            f"--diffar-decoder-conditioning {BLOCK_REFRESH_CONDITIONING}, got "
-            f"{args.diffar_decoder_conditioning!r}."
+            "generate_stride requires --diffar-decoder-conditioning in "
+            f"{sorted(BLOCK_REFRESH_CONDITIONINGS)}, got {args.diffar_decoder_conditioning!r}."
         )
     if args.diffar_clean_compression != "none":
         raise ValueError("generate_stride requires --diffar-clean-compression none.")
-    if args.diffar_refresh_mode != "block":
+    if args.diffar_refresh_mode not in ("block", "token"):
         raise ValueError(
-            "generate_stride requires --diffar-refresh-mode block (the stride is a "
-            "scoring-equivalent generation mode of the block-refresh checkpoint, not the token refresh flag)."
+            f"generate_stride requires --diffar-refresh-mode block or token, got {args.diffar_refresh_mode!r}."
         )
     if getattr(model.config, "multi_latent_attention", False):
         raise ValueError("DiffAR block-refresh KV-cache generation does not support MLA yet.")
 
+    is_fuse_mode = args.diffar_decoder_conditioning in FUSE_CONDITIONING_MODES
+    eod_token_id = int(getattr(model.diffar_config, "eod_token_id", -1))
     block_size = int(args.diffar_block_size)
-    stride = int(getattr(args, "diffar_refresh_stride", 0) or block_size)
+    raw_stride = int(getattr(args, "diffar_refresh_stride", 0) or 0)
+    if args.diffar_refresh_mode == "token":
+        # Token refresh (re-encode the noisy block before every decoder step) is exactly stride 1.
+        if not is_fuse_mode:
+            raise ValueError(
+                "generate_stride supports --diffar-refresh-mode token only for fuse conditioning; "
+                "use non-cached sampling for other conditionings."
+            )
+        if raw_stride > 0:
+            raise ValueError("--diffar-refresh-stride requires --diffar-refresh-mode block")
+        stride = 1
+    else:
+        stride = raw_stride or block_size
     if stride < 1:
         raise ValueError(f"--diffar-refresh-stride must be >= 1, got {stride}")
     mask_token_id = int(args.diffar_mask_token_id)
@@ -2636,81 +3736,225 @@ def generate_stride(model, prompt: torch.Tensor, tokenizer, args) -> torch.Tenso
     out = prompt
     valid_vocab_size = None
     stop_now = False
-    encoder_cache = _init_diffar_encoder_cache(model)
-    dec_clean_cache = _init_block_refresh_decoder_clean_cache(model)
+    max_kv_len = min(seq_length, max(block_size, ((initial_curr_len // block_size) + n_blocks) * block_size))
+    graph_runner, graph_valid_vocab = _maybe_get_cuda_graph_runner(
+        model,
+        args,
+        tokenizer,
+        batch_size=batch_size,
+        block_size=block_size,
+        max_kv_len=max_kv_len,
+        seq_length=seq_length,
+        device=device,
+        is_fuse_mode=is_fuse_mode,
+    )
+    if graph_runner is not None:
+        valid_vocab_size = graph_valid_vocab
+        encoder_cache = {
+            "cached_len": 0,
+            "prefix_start_idx": 0,
+            "max_kv_len": graph_runner.cap,
+            "k_bufs": graph_runner.enc_k_bufs,
+            "v_bufs": graph_runner.enc_v_bufs,
+        }
+        dec_clean_cache = {
+            "clean_len": 0,
+            "max_kv_len": graph_runner.cap,
+            "k_bufs": graph_runner.dec_k_bufs,
+            "v_bufs": graph_runner.dec_v_bufs,
+        }
+        base_rope = graph_runner.base_rope
+    else:
+        encoder_cache, dec_clean_cache = _init_block_refresh_static_caches(
+            model, max_kv_len=max_kv_len, is_fuse_mode=is_fuse_mode, block_size=block_size
+        )
+        base_rope = (
+            model._rope(max_kv_len).contiguous()
+            if model.position_embedding_type == "rope"
+            else None
+        )
+
+    noisy_block = torch.empty((batch_size, block_size), dtype=torch.long, device=device)
+    finished = (
+        torch.zeros((batch_size,), dtype=torch.bool, device=device)
+        if stop_eos_id is not None
+        else None
+    )
     emitted = 0  # generated tokens since the prompt end (residual prompt tokens do not count)
     stats = {"encoder_passes": 0, "kv_rebuilds": 0, "blocks": 0, "decoder_steps": 0}
 
     global _PRINTED
     for _ in range(n_blocks):
+        prefix_start_idx = max(0, int(out.size(1)) - max_prefix_len) if max_prefix_len > 0 else int(out.size(1))
         x0 = out[:, -max_prefix_len:] if max_prefix_len > 0 else out[:, :0]
         curr_len = x0.size(1)
         aligned_len = (curr_len // block_size) * block_size
         residual = curr_len - aligned_len
         block_start = aligned_len
 
-        # 1) extend encoder clean cache + decoder clean-stream KV cache (stock).
-        _extend_block_refresh_caches(model, encoder_cache, dec_clean_cache, x0[:, :aligned_len], block_size=block_size)
+        # 1) extend encoder clean cache + decoder clean-stream KV cache (parallel prefill / CUDAGraph commit).
+        _extend_block_refresh_caches_static(
+            model,
+            encoder_cache,
+            dec_clean_cache,
+            x0[:, :aligned_len],
+            block_size=block_size,
+            base_rope=base_rope,
+            prefix_start_idx=prefix_start_idx,
+            graph_runner=graph_runner,
+        )
 
-        # 2) encode the noisy block once at block start (residual tokens + MASKs) -- stock step.
-        noisy_block = torch.full((batch_size, block_size), mask_token_id, dtype=torch.long, device=device)
+        # 2) encode the noisy block once at block start (residual tokens + MASKs).
+        noisy_block.fill_(mask_token_id)
         if residual > 0:
-            noisy_block[:, :residual] = x0[:, aligned_len:curr_len]
-        noisy_encoder_hidden = _encode_noisy_block_block_refresh(
-            model, encoder_cache, noisy_block, block_start=block_start
+            noisy_block[:, :residual].copy_(x0[:, aligned_len:curr_len])
+        noisy_encoder_hidden = _encode_noisy_block_static(
+            model,
+            encoder_cache,
+            noisy_block,
+            block_start=block_start,
+            base_rope=base_rope,
+            graph_runner=graph_runner,
         )
         stats["encoder_passes"] += 1
         stats["blocks"] += 1
 
-        # 3) per-block decoder caches: pre-allocated SDPA buffers (keep_prefix_lists=True for stride rebuilds).
-        base_rope = model._rope(block_start + block_size) if model.position_embedding_type == "rope" else None
-        layer_caches = _init_block_refresh_per_block_buffers(
-            dec_clean_cache,
-            num_layers=len(model.decoder.layers),
-            block_size=block_size,
-            keep_prefix_lists=True,
+        # 3) legacy per-block buffers only for prefix+cs+ar; fuse+cs+ar uses dec_clean_cache directly.
+        layer_caches = (
+            None
+            if is_fuse_mode
+            else _init_prefix_per_block_buffers_from_static(
+                dec_clean_cache,
+                num_layers=len(model.decoder.layers),
+                block_size=block_size,
+                keep_prefix_lists=True,
+            )
         )
+        legacy_dec_clean_for_prefix = None
+        if not is_fuse_mode:
+            clen = int(dec_clean_cache["clean_len"])
+            legacy_dec_clean_for_prefix = {
+                "clean_len": clen,
+                "keys": [
+                    (kb[:, :, :clen, :].permute(2, 0, 1, 3).contiguous() if kb is not None and clen > 0 else None)
+                    for kb in dec_clean_cache["k_bufs"]
+                ],
+                "values": [
+                    (vb[:, :, :clen, :].permute(2, 0, 1, 3).contiguous() if vb is not None and clen > 0 else None)
+                    for vb in dec_clean_cache["v_bufs"]
+                ],
+            }
 
         block_tokens = []
+        block_prev_tokens: list[torch.Tensor] = []
+        block_prev_nulls: list[torch.Tensor] = []
+        prev_emitted: torch.Tensor | None = None
         for offset in range(block_size):
             position = block_start + offset
-            # stride refresh: before the decoder step at block offset residual + m*K (m >= 1).  Windows are
-            # anchored at the block's first decoder step (offset == residual), exactly as
-            # _score_diffar_coarse_to_fine anchors on the first unreleased position of each block; the block's
-            # first step is covered by the block-start encode.
             if offset > residual and (offset - residual) % stride == 0:
-                noisy_block = torch.full(
-                    (batch_size, block_size), mask_token_id, dtype=torch.long, device=device
-                )
+                noisy_block.fill_(mask_token_id)
                 if residual > 0:
-                    noisy_block[:, :residual] = x0[:, aligned_len:curr_len]
+                    noisy_block[:, :residual].copy_(x0[:, aligned_len:curr_len])
                 if block_tokens:
-                    noisy_block[:, residual:offset] = torch.cat(block_tokens, dim=1)
-                noisy_encoder_hidden = _encode_noisy_block_block_refresh(
-                    model, encoder_cache, noisy_block, block_start=block_start
+                    noisy_block[:, residual:offset].copy_(torch.cat(block_tokens, dim=1))
+                noisy_encoder_hidden = _encode_noisy_block_static(
+                    model,
+                    encoder_cache,
+                    noisy_block,
+                    block_start=block_start,
+                    base_rope=base_rope,
+                    graph_runner=graph_runner,
                 )
                 stats["encoder_passes"] += 1
-                _rebuild_noisy_kv_stride(
-                    model,
-                    noisy_encoder_hidden[:offset],
-                    offset=offset,
-                    block_start=block_start,
-                    layer_caches=layer_caches,
-                    dec_clean_cache=dec_clean_cache,
-                    base_rope=base_rope,
-                )
+                rebuild_input = noisy_encoder_hidden[:offset]
+                if is_fuse_mode:
+                    prev_chunk = torch.cat(block_prev_tokens, dim=1)
+                    null_chunk = torch.cat(block_prev_nulls, dim=1)
+                    rebuild_input = model._fuse_noisy_hidden(
+                        rebuild_input,
+                        prev_chunk,
+                        prev_is_null=null_chunk,
+                        noisy_position_offset=block_start,
+                    )
+                    _rebuild_noisy_kv_stride_static(
+                        model,
+                        rebuild_input,
+                        offset=offset,
+                        block_start=block_start,
+                        dec_cache=dec_clean_cache,
+                        base_rope=base_rope,
+                    )
+                else:
+                    _rebuild_noisy_kv_stride(
+                        model,
+                        rebuild_input,
+                        offset=offset,
+                        block_start=block_start,
+                        layer_caches=layer_caches,
+                        dec_clean_cache=legacy_dec_clean_for_prefix,
+                        base_rope=base_rope,
+                    )
                 stats["kv_rebuilds"] += 1
 
-            # 4) the stock single-token decoder step.
+            # 4) single-token decoder step.
             hidden_states = noisy_encoder_hidden[offset : offset + 1]
-            decoded = _decode_one_block_refresh_token_cached(
-                model,
-                hidden_states,
-                position=position,
-                layer_caches=layer_caches,
-                dec_clean_cache=dec_clean_cache,
-                base_rope=base_rope,
-            )
+            if is_fuse_mode:
+                prev_tok, is_null = _fuse_step_prev_and_null(
+                    x0,
+                    prev_emitted,
+                    block_start=block_start,
+                    offset=offset,
+                    batch_size=batch_size,
+                    device=device,
+                    eod_token_id=eod_token_id,
+                )
+                block_prev_tokens.append(prev_tok)
+                block_prev_nulls.append(is_null)
+                if graph_runner is not None:
+                    graph_out = graph_runner.run_decoder_step(hidden_states, prev_tok, is_null, position)
+                    stats["decoder_steps"] += 1
+                    if offset < residual:
+                        token = x0[:, aligned_len + offset : aligned_len + offset + 1]
+                    else:
+                        if graph_runner.greedy_in_graph:
+                            token = graph_out.clone()
+                        else:
+                            if valid_vocab_size is None:
+                                valid_vocab_size = _infer_valid_vocab_size(
+                                    args, tokenizer, graph_out.size(-1)
+                                )
+                            token = _sample_token_synced(graph_out, generator, args, valid_vocab_size)
+                        token, hit_eos = _update_eos_finished(token, finished, stop_eos_id)
+                        block_tokens.append(token)
+                        emitted += 1
+                        if emitted >= max_new_tokens or hit_eos:
+                            stop_now = True
+                            break
+                    prev_emitted = token
+                    continue
+
+                hidden_states = model._fuse_noisy_hidden(
+                    hidden_states,
+                    prev_tok,
+                    prev_is_null=is_null,
+                    noisy_position_offset=position,
+                )
+                decoded = _decode_one_fuse_token_static(
+                    model,
+                    hidden_states,
+                    position=position,
+                    dec_cache=dec_clean_cache,
+                    base_rope=base_rope,
+                )
+            else:
+                decoded = _decode_one_block_refresh_token_cached(
+                    model,
+                    hidden_states,
+                    position=position,
+                    layer_caches=layer_caches,
+                    dec_clean_cache=legacy_dec_clean_for_prefix,
+                    base_rope=base_rope,
+                )
             stats["decoder_steps"] += 1
 
             if offset < residual:
@@ -2721,24 +3965,28 @@ def generate_stride(model, prompt: torch.Tensor, tokenizer, args) -> torch.Tenso
                 if valid_vocab_size is None:
                     valid_vocab_size = _infer_valid_vocab_size(args, tokenizer, step_logits.size(-1))
                 token = _sample_token_synced(step_logits, generator, args, valid_vocab_size)
+                token, hit_eos = _update_eos_finished(token, finished, stop_eos_id)
                 block_tokens.append(token)
                 emitted += 1
-                hit_eos = (
-                    stop_eos_id is not None
-                    and batch_size == 1
-                    and int(token[0, 0].item()) == stop_eos_id
-                )
                 if emitted >= max_new_tokens or hit_eos:
                     stop_now = True
                     break
 
-            _append_prefix_token_to_decoder_cache(
-                model, layer_caches, token, position=position, base_rope=base_rope
-            )
+            prev_emitted = token
+            if not is_fuse_mode:
+                _append_prefix_token_to_decoder_cache(
+                    model, layer_caches, token, position=position, base_rope=base_rope
+                )
 
         if block_tokens:
             out = torch.cat([out, torch.cat(block_tokens, dim=1)], dim=1)
         if stop_now:
+            break
+        if (
+            stop_callback is not None
+            and batch_size == 1
+            and stop_callback(out[0, prompt.size(1) :])
+        ):
             break
 
     if not _PRINTED:
@@ -2783,7 +4031,22 @@ def main() -> None:
     torch.manual_seed(int(args.seed))
     torch.cuda.manual_seed(int(args.seed))
 
+    encoder_layers = int(args.encoder_num_layers or args.num_layers)
+    decoder_layers = (
+        int(args.decoder_num_layers)
+        if args.decoder_num_layers is not None
+        else int(args.num_layers)
+    )
+    keep_base = os.environ.get("DIFFAR_EVAL_KEEP_BASE_NUM_LAYERS")
+    if keep_base == "1":
+        args.num_layers = encoder_layers
+    elif keep_base == "0" or args.diffar_decoder_conditioning in FUSE_CONDITIONING_MODES:
+        args.num_layers = encoder_layers + decoder_layers
+
     tokenizer = build_tokenizer(args)
+    if int(getattr(args, "diffar_eod_token_id", -1)) == -1:
+        eod = getattr(tokenizer, "eod", None)
+        args.diffar_eod_token_id = int(eod) if eod is not None else -2
     model = _build_model()
     device = torch.device("cuda", torch.cuda.current_device())
 

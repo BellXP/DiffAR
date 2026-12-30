@@ -25,6 +25,29 @@ def shift_right_per_block(tokens: torch.Tensor, block_size: int, mask_token_id: 
     return shifted.view(batch, seq_len)
 
 
+def build_prev_token_ids_and_null_mask(
+    tokens: torch.Tensor,
+    eod_token_id: Optional[int] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return shifted previous token ids and a bool mask indicating null-start positions.
+
+    Position 0 is always marked null; if ``eod_token_id`` is provided (and >= 0),
+    any position immediately following an EOD token is also marked null so packed
+    documents reset cleanly to the learned ``e_null`` vector.
+    """
+    batch, seq_len = tokens.shape
+    prev_ids = torch.zeros_like(tokens)
+    null_mask = torch.zeros((batch, seq_len), dtype=torch.bool, device=tokens.device)
+    if seq_len == 0:
+        return prev_ids, null_mask
+    null_mask[:, 0] = True
+    if seq_len > 1:
+        prev_ids[:, 1:] = tokens[:, :-1]
+        if eod_token_id is not None and int(eod_token_id) >= 0:
+            null_mask[:, 1:] = tokens[:, :-1] == int(eod_token_id)
+    return prev_ids, null_mask
+
+
 def sample_noisy_per_block(
     tokens: torch.Tensor,
     block_size: int,
@@ -52,6 +75,18 @@ def sample_noisy_per_block(
         cut = torch.randint(block_size, (batch, num_blocks, 1), device=tokens.device)
         offsets = torch.arange(block_size, device=tokens.device).view(1, 1, block_size)
         masked = offsets >= cut
+    elif corruption_mode == "full_mask":
+        # Every position of every block is masked (k=S full-block draft state).
+        masked = torch.ones_like(blocks, dtype=torch.bool)
+    elif corruption_mode == "bc_full50":
+        # Block-causal suffix masking where, per block independently, with prob 0.5 the
+        # whole block is masked (cut=0) and otherwise cut ~ Uniform{0..S-1} exactly as in
+        # block_causal. For S=16: P(cut=0)=0.5+0.5/16=0.53125, P(cut=c)=0.03125 for c>=1.
+        cut = torch.randint(block_size, (batch, num_blocks, 1), device=tokens.device)
+        full_block = torch.rand(batch, num_blocks, 1, device=tokens.device) < 0.5
+        cut = cut.masked_fill(full_block, 0)
+        offsets = torch.arange(block_size, device=tokens.device).view(1, 1, block_size)
+        masked = offsets >= cut
     elif corruption_mode == "hybrid":
         if not 0.0 <= hybrid_random_mask_prob <= 1.0:
             raise ValueError(
@@ -77,7 +112,7 @@ def sample_noisy_per_block(
     else:
         raise ValueError(
             f"Unsupported DiffAR corruption_mode={corruption_mode!r}; "
-            "expected 'random_mask', 'block_causal', or 'hybrid'."
+            "expected 'random_mask', 'block_causal', 'full_mask', 'bc_full50', or 'hybrid'."
         )
 
     noisy = blocks.masked_fill(masked, mask_token_id)
@@ -103,6 +138,100 @@ class MemmapSequenceDataset(Dataset):
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
         sample = np.asarray(self.data[idx : idx + self.seq_len], dtype=np.int64)
         return {"tokens": torch.from_numpy(sample)}
+
+
+class NonOverlappingMemmapChunkDataset(Dataset):
+    """Non-overlapping seq_len chunks over a raw memmap token file.
+
+    Carves the trailing ``val_tokens`` tokens (default 20,000,000 per FineWeb-Edu
+    Qwen3 metadata) as ``valid``/``test`` and ``[0, N - val_tokens)`` as ``train``.
+    """
+
+    def __init__(
+        self,
+        path: str,
+        seq_len: int,
+        split: str,
+        dtype: str = "uint32",
+        val_tokens: int = 20_000_000,
+    ) -> None:
+        self.data = np.memmap(path, dtype=np.dtype(dtype), mode="r")
+        self.seq_len = int(seq_len)
+        total_tokens = len(self.data)
+        if total_tokens < self.seq_len:
+            raise ValueError(f"{path} has {total_tokens} tokens, fewer than seq_len={self.seq_len}")
+        eff_val = int(val_tokens)
+        if eff_val <= 0 or eff_val + self.seq_len > total_tokens:
+            eff_val = max(self.seq_len, (total_tokens // 10 // self.seq_len) * self.seq_len)
+            eff_val = min(eff_val, total_tokens - self.seq_len) if total_tokens >= 2 * self.seq_len else 0
+        train_tokens = total_tokens - eff_val
+        if split == "train":
+            self.offset = 0
+            self.num_chunks = train_tokens // self.seq_len
+        elif split in {"valid", "test"}:
+            if eff_val >= self.seq_len:
+                self.offset = train_tokens
+                self.num_chunks = eff_val // self.seq_len
+            else:
+                self.offset = 0
+                self.num_chunks = train_tokens // self.seq_len
+        else:
+            raise ValueError(f"Unsupported split={split!r}")
+        if self.num_chunks <= 0:
+            raise ValueError(f"{path} produced 0 chunks for split={split!r}, seq_len={self.seq_len}")
+
+    def __len__(self) -> int:
+        return self.num_chunks
+
+    def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
+        chunk_idx = int(idx) % self.num_chunks
+        start = self.offset + chunk_idx * self.seq_len
+        sample = np.asarray(self.data[start : start + self.seq_len], dtype=np.int64)
+        return {"tokens": torch.from_numpy(sample)}
+
+
+class HybridIndexedMemmapDataset(Dataset):
+    """Deterministic O(1) blend of a primary indexed dataset and an extra memmap dataset."""
+
+    def __init__(
+        self,
+        primary_ds: Dataset,
+        extra_ds: Dataset,
+        extra_weight: float,
+        *,
+        seed: int = 1234,
+    ) -> None:
+        if not 0.0 <= float(extra_weight) <= 1.0:
+            raise ValueError(f"extra_weight must be in [0, 1], got {extra_weight}")
+        if len(extra_ds) <= 0:
+            raise ValueError("extra_ds must be non-empty")
+        self.primary_ds = primary_ds
+        self.extra_ds = extra_ds
+        self.extra_weight = float(extra_weight)
+        self.seed = int(seed)
+
+    @staticmethod
+    def _mix_hash(seed: int, idx: int) -> int:
+        x = (idx + 0x9E3779B97F4A7C15 + seed * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+        x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+        x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+        x = x ^ (x >> 31)
+        return x
+
+    def __len__(self) -> int:
+        if isinstance(self.primary_ds, NonOverlappingMemmapChunkDataset):
+            return max(len(self.primary_ds), len(self.extra_ds))
+        return len(self.primary_ds)
+
+    def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
+        h = self._mix_hash(self.seed, int(idx))
+        u = (h & 0xFFFFFFFF) / 4294967296.0
+        if u < self.extra_weight:
+            extra_idx = (h >> 32) % len(self.extra_ds)
+            item = self.extra_ds[extra_idx]
+        else:
+            item = self.primary_ds[idx]
+        return {"tokens": item["tokens"]}
 
 
 class JsonlTokenDataset(Dataset):
@@ -269,7 +398,56 @@ def build_diffar_datasets(args, tokenizer, train_val_test_num_samples=None):
     data_format = args.diffar_data_format
 
     if data_format == "indexed":
-        return _build_indexed_diffar_datasets(args, train_val_test_num_samples)
+        train_ds, valid_ds, test_ds = _build_indexed_diffar_datasets(args, train_val_test_num_samples)
+        extra_path = getattr(args, "diffar_extra_memmap_path", None)
+        extra_weight = float(getattr(args, "diffar_extra_memmap_weight", 0.0) or 0.0)
+        if extra_path and extra_weight > 0.0:
+            dtype = getattr(args, "diffar_memmap_dtype", "uint32")
+            seed = int(getattr(args, "seed", 1234))
+            if train_ds is not None:
+                extra_train = NonOverlappingMemmapChunkDataset(
+                    extra_path, seq_len, "train", dtype=dtype
+                )
+                train_ds = HybridIndexedMemmapDataset(
+                    train_ds, extra_train, extra_weight, seed=seed
+                )
+            if valid_ds is not None or test_ds is not None:
+                extra_val = NonOverlappingMemmapChunkDataset(
+                    extra_path, seq_len, "valid", dtype=dtype
+                )
+                if valid_ds is not None:
+                    valid_ds = HybridIndexedMemmapDataset(
+                        valid_ds, extra_val, extra_weight, seed=seed + 1
+                    )
+                if test_ds is not None:
+                    test_ds = HybridIndexedMemmapDataset(
+                        test_ds, extra_val, extra_weight, seed=seed + 2
+                    )
+        return train_ds, valid_ds, test_ds
+
+    if data_format == "packed_memmap":
+        dtype = getattr(args, "diffar_memmap_dtype", "uint32")
+        train_ds = NonOverlappingMemmapChunkDataset(
+            args.diffar_data_path, seq_len, "train", dtype=dtype
+        )
+        valid_ds = NonOverlappingMemmapChunkDataset(
+            args.diffar_data_path, seq_len, "valid", dtype=dtype
+        )
+        test_ds = valid_ds
+        extra_path = getattr(args, "diffar_extra_memmap_path", None)
+        extra_weight = float(getattr(args, "diffar_extra_memmap_weight", 0.0) or 0.0)
+        if extra_path and extra_weight > 0.0:
+            seed = int(getattr(args, "seed", 1234))
+            extra_train = NonOverlappingMemmapChunkDataset(
+                extra_path, seq_len, "train", dtype=dtype
+            )
+            extra_val = NonOverlappingMemmapChunkDataset(
+                extra_path, seq_len, "valid", dtype=dtype
+            )
+            train_ds = HybridIndexedMemmapDataset(train_ds, extra_train, extra_weight, seed=seed)
+            valid_ds = HybridIndexedMemmapDataset(valid_ds, extra_val, extra_weight, seed=seed + 1)
+            test_ds = HybridIndexedMemmapDataset(test_ds, extra_val, extra_weight, seed=seed + 2)
+        return train_ds, valid_ds, test_ds
 
     if data_format == "memmap":
         train_ds = MemmapSequenceDataset(

@@ -12,6 +12,7 @@ import torch.nn as nn
 from torch.nn import functional as F
 from torch import Tensor
 
+from megatron.core import parallel_state
 from megatron.core.enums import ModelType
 from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
 from megatron.core.models.backends import LocalSpecProvider
@@ -53,6 +54,12 @@ from megatron.core.transformer.transformer_layer import TransformerLayer, Transf
 from megatron.core.typed_torch import apply_module
 from megatron.core.utils import get_tensor_model_parallel_group_if_none
 
+from megatron_diffar.data import build_prev_token_ids_and_null_mask
+from megatron_diffar.lora import (
+    LoRAStreamState,
+    apply_stream_routed_gated_lora,
+    lora_stream_context as _lora_stream_ctx,
+)
 from megatron_diffar.masks import FlexAttentionMask, MagiAttentionMask
 
 
@@ -64,10 +71,22 @@ DECODER_CONDITIONING_MODES = {
     "prefix+cl",
     "prefix+cs",
     "prefix+cs+ar",
+    "fuse+cs+ar",
 }
 CLEAN_STREAM_CONDITIONING_MODES = {
     "prefix+cs",
     "prefix+cs+ar",
+    "fuse+cs+ar",
+}
+CAUSAL_CLEAN_ENCODER_MODES = {
+    "prefix+cs+ar",
+    "fuse+cs+ar",
+}
+FUSE_CONDITIONING_MODES = {
+    "fuse+cs+ar",
+}
+SELF_ATTN_DECODER_MODES = {
+    "fuse+cs+ar",
 }
 CLEAN_COMPRESSION_MODES = {"none", "linear", "qformer"}
 
@@ -93,14 +112,32 @@ except ImportError:
     TESpecProvider = None
     HAVE_TE = False
 
+from megatron.core.transformer.torch_norm import WrappedTorchNorm
+
 try:
     from megatron.core.fusions.fused_layer_norm import FusedLayerNorm
 
     LNImpl = FusedLayerNorm
 except ImportError:
-    from megatron.core.transformer.torch_norm import WrappedTorchNorm
-
     LNImpl = WrappedTorchNorm
+
+
+class _TypedWrappedTorchNorm:
+    """WrappedTorchNorm honoring config.params_dtype (e.g. bfloat16 on CPU/GPU)."""
+
+    def __new__(cls, config: TransformerConfig, hidden_size: int, eps: float = 1e-5, **kwargs):
+        mod = WrappedTorchNorm(config, hidden_size, eps=eps, **kwargs)
+        params_dtype = getattr(config, "params_dtype", None)
+        if params_dtype is not None:
+            mod = mod.to(dtype=params_dtype)
+        return mod
+
+
+def _local_norm_module(config: Optional[TransformerConfig]):
+    if config is not None and getattr(config, "normalization", "LayerNorm") != "LayerNorm":
+        config.persist_layer_norm = False
+        return _TypedWrappedTorchNorm
+    return LNImpl
 
 
 def _check_te() -> None:
@@ -877,10 +914,12 @@ def _local_encoder_layer_spec(config: TransformerConfig, attention_backend: str,
     sharded_state_dict_keys_map = {"input_layernorm.": "self_attention.linear_qkv.layer_norm_"}
     if not is_moe_layer:
         sharded_state_dict_keys_map["pre_mlp_layernorm."] = "mlp.linear_fc1.layer_norm_"
+    norm_impl = _local_norm_module(config)
+    qk_norm = norm_impl if getattr(config, "qk_layernorm", False) else IdentityOp
     return ModuleSpec(
         module=TransformerLayer,
         submodules=TransformerLayerSubmodules(
-            input_layernorm=LNImpl,
+            input_layernorm=norm_impl,
             self_attention=ModuleSpec(
                 module=SelfAttention,
                 params={"attn_mask_type": AttnMaskType.arbitrary},
@@ -888,12 +927,12 @@ def _local_encoder_layer_spec(config: TransformerConfig, attention_backend: str,
                     linear_qkv=ColumnParallelLinear,
                     core_attention=_core_attention_module("local", attention_backend),
                     linear_proj=RowParallelLinear,
-                    q_layernorm=IdentityOp,
-                    k_layernorm=IdentityOp,
+                    q_layernorm=qk_norm,
+                    k_layernorm=qk_norm,
                 ),
             ),
             self_attn_bda=get_bias_dropout_add,
-            pre_mlp_layernorm=LNImpl,
+            pre_mlp_layernorm=norm_impl,
             mlp=_mlp_module_spec("local", config, force_dense=force_dense),
             mlp_bda=get_bias_dropout_add,
             sharded_state_dict_keys_map=sharded_state_dict_keys_map,
@@ -904,6 +943,7 @@ def _local_encoder_layer_spec(config: TransformerConfig, attention_backend: str,
 def _te_encoder_layer_spec(config: TransformerConfig, attention_backend: str, *, force_dense: bool = False) -> ModuleSpec:
     _check_te()
     is_moe_layer = _moe_enabled(config) and not force_dense
+    qk_norm = TENorm if getattr(config, "qk_layernorm", False) else IdentityOp
     return ModuleSpec(
         module=TransformerLayer,
         submodules=TransformerLayerSubmodules(
@@ -914,8 +954,8 @@ def _te_encoder_layer_spec(config: TransformerConfig, attention_backend: str, *,
                     linear_qkv=TELayerNormColumnParallelLinear,
                     core_attention=_core_attention_module("transformer_engine", attention_backend),
                     linear_proj=TERowParallelLinear,
-                    q_layernorm=IdentityOp,
-                    k_layernorm=IdentityOp,
+                    q_layernorm=qk_norm,
+                    k_layernorm=qk_norm,
                 ),
             ),
             self_attn_bda=get_bias_dropout_add,
@@ -929,11 +969,11 @@ def _te_encoder_layer_spec(config: TransformerConfig, attention_backend: str, *,
 
 
 def _local_mla_attention_submodules(
-    attention_backend: str, qk_layernorm: bool
+    attention_backend: str, qk_layernorm: bool, config: Optional[TransformerConfig] = None
 ) -> MLASelfAttentionSubmodules:
     if attention_backend not in {"dense", "flex"}:
         raise ValueError("DiffAR MLA currently supports only --diffar-attention-backend dense or flex")
-    qk_norm = LNImpl if qk_layernorm else IdentityOp
+    qk_norm = _local_norm_module(config) if qk_layernorm else IdentityOp
     return MLASelfAttentionSubmodules(
         q_layernorm=qk_norm,
         kv_layernorm=qk_norm,
@@ -983,14 +1023,14 @@ def _local_encoder_mla_layer_spec(
     return ModuleSpec(
         module=TransformerLayer,
         submodules=TransformerLayerSubmodules(
-            input_layernorm=LNImpl,
+            input_layernorm=_local_norm_module(config),
             self_attention=ModuleSpec(
                 module=DiffARMLASelfAttention,
                 params={"attn_mask_type": AttnMaskType.arbitrary},
-                submodules=_local_mla_attention_submodules(attention_backend, qk_layernorm),
+                submodules=_local_mla_attention_submodules(attention_backend, qk_layernorm, config),
             ),
             self_attn_bda=get_bias_dropout_add,
-            pre_mlp_layernorm=LNImpl,
+            pre_mlp_layernorm=_local_norm_module(config),
             mlp=_mlp_module_spec("local", config, force_dense=force_dense),
             mlp_bda=get_bias_dropout_add,
         ),
@@ -1031,7 +1071,7 @@ def _local_decoder_layer_spec(
     return ModuleSpec(
         module=DiffARDecoderLayer,
         submodules=TransformerLayerSubmodules(
-            input_layernorm=LNImpl,
+            input_layernorm=_local_norm_module(config),
             self_attention=IdentityOp,
             self_attn_bda=IdentityFuncOp,
             pre_cross_attn_layernorm=IdentityOp,
@@ -1046,7 +1086,7 @@ def _local_decoder_layer_spec(
                 ),
             ),
             cross_attn_bda=get_bias_dropout_add,
-            pre_mlp_layernorm=LNImpl,
+            pre_mlp_layernorm=_local_norm_module(config),
             mlp=_mlp_module_spec("local", config, force_dense=force_dense),
             mlp_bda=get_bias_dropout_add,
         ),
@@ -1063,17 +1103,17 @@ def _local_decoder_mla_layer_spec(
     return ModuleSpec(
         module=DiffARDecoderLayer,
         submodules=TransformerLayerSubmodules(
-            input_layernorm=LNImpl,
+            input_layernorm=_local_norm_module(config),
             self_attention=IdentityOp,
             self_attn_bda=IdentityFuncOp,
             pre_cross_attn_layernorm=IdentityOp,
             cross_attention=ModuleSpec(
                 module=DiffARMLAFusedCrossAttention,
                 params={"attn_mask_type": AttnMaskType.arbitrary},
-                submodules=_local_mla_attention_submodules(attention_backend, qk_layernorm),
+                submodules=_local_mla_attention_submodules(attention_backend, qk_layernorm, config),
             ),
             cross_attn_bda=get_bias_dropout_add,
-            pre_mlp_layernorm=LNImpl,
+            pre_mlp_layernorm=_local_norm_module(config),
             mlp=_mlp_module_spec("local", config, force_dense=force_dense),
             mlp_bda=get_bias_dropout_add,
         ),
@@ -1184,7 +1224,7 @@ def get_diffar_encoder_block_spec(
         layers = _layer_specs_from_pattern(dense_layer, moe_layer, pattern)
     else:
         layers = [dense_layer] * num_layers
-    layer_norm = TENorm if transformer_impl == "transformer_engine" else LNImpl
+    layer_norm = TENorm if transformer_impl == "transformer_engine" else _local_norm_module(config)
     return TransformerBlockSubmodules(layers, layer_norm=layer_norm)
 
 
@@ -1197,29 +1237,54 @@ def get_diffar_decoder_block_spec(
     qk_layernorm: bool = False,
     stack_offset: int = 0,
     total_layers: Optional[int] = None,
+    use_self_attention: bool = False,
 ) -> TransformerBlockSubmodules:
     total_layers = stack_offset + num_layers if total_layers is None else total_layers
-    dense_layer = (
-        _te_decoder_mla_layer_spec(config, attention_backend, qk_layernorm, force_dense=True)
-        if transformer_impl == "transformer_engine" and use_mla
-        else _te_decoder_layer_spec(config, attention_backend, force_dense=True)
-        if transformer_impl == "transformer_engine"
-        else _local_decoder_mla_layer_spec(
-            config, attention_backend, qk_layernorm, force_dense=True
-        )
-        if use_mla
-        else _local_decoder_layer_spec(config, attention_backend, force_dense=True)
-    )
-    if _moe_enabled(config):
-        moe_layer = (
-            _te_decoder_mla_layer_spec(config, attention_backend, qk_layernorm)
+    if use_self_attention:
+        dense_layer = (
+            _te_encoder_mla_layer_spec(config, attention_backend, qk_layernorm, force_dense=True)
             if transformer_impl == "transformer_engine" and use_mla
-            else _te_decoder_layer_spec(config, attention_backend)
+            else _te_encoder_layer_spec(config, attention_backend, force_dense=True)
             if transformer_impl == "transformer_engine"
-            else _local_decoder_mla_layer_spec(config, attention_backend, qk_layernorm)
+            else _local_encoder_mla_layer_spec(
+                config, attention_backend, qk_layernorm, force_dense=True
+            )
             if use_mla
-            else _local_decoder_layer_spec(config, attention_backend)
+            else _local_encoder_layer_spec(config, attention_backend, force_dense=True)
         )
+    else:
+        dense_layer = (
+            _te_decoder_mla_layer_spec(config, attention_backend, qk_layernorm, force_dense=True)
+            if transformer_impl == "transformer_engine" and use_mla
+            else _te_decoder_layer_spec(config, attention_backend, force_dense=True)
+            if transformer_impl == "transformer_engine"
+            else _local_decoder_mla_layer_spec(
+                config, attention_backend, qk_layernorm, force_dense=True
+            )
+            if use_mla
+            else _local_decoder_layer_spec(config, attention_backend, force_dense=True)
+        )
+    if _moe_enabled(config):
+        if use_self_attention:
+            moe_layer = (
+                _te_encoder_mla_layer_spec(config, attention_backend, qk_layernorm)
+                if transformer_impl == "transformer_engine" and use_mla
+                else _te_encoder_layer_spec(config, attention_backend)
+                if transformer_impl == "transformer_engine"
+                else _local_encoder_mla_layer_spec(config, attention_backend, qk_layernorm)
+                if use_mla
+                else _local_encoder_layer_spec(config, attention_backend)
+            )
+        else:
+            moe_layer = (
+                _te_decoder_mla_layer_spec(config, attention_backend, qk_layernorm)
+                if transformer_impl == "transformer_engine" and use_mla
+                else _te_decoder_layer_spec(config, attention_backend)
+                if transformer_impl == "transformer_engine"
+                else _local_decoder_mla_layer_spec(config, attention_backend, qk_layernorm)
+                if use_mla
+                else _local_decoder_layer_spec(config, attention_backend)
+            )
         pattern = _moe_layer_pattern(
             config,
             stack_name="decoder",
@@ -1230,7 +1295,7 @@ def get_diffar_decoder_block_spec(
         layers = _layer_specs_from_pattern(dense_layer, moe_layer, pattern)
     else:
         layers = [dense_layer] * num_layers
-    layer_norm = TENorm if transformer_impl == "transformer_engine" else LNImpl
+    layer_norm = TENorm if transformer_impl == "transformer_engine" else _local_norm_module(config)
     return TransformerBlockSubmodules(layers, layer_norm=layer_norm)
 
 
@@ -1596,11 +1661,135 @@ class DiffARModelConfig:
         "prefix+cl",
         "prefix+cs",
         "prefix+cs+ar",
+        "fuse+cs+ar",
     ] = "tok"
     clean_compression: Literal["none", "linear", "qformer"] = "none"
     clean_compression_rate: int = 1
     clean_qformer_num_layers: int = 1
     clean_qformer_use_kv_cache: bool = False
+    eod_token_id: int = -1
+    fuse_zero_init: bool = False
+    encoder_final_norm: bool = True
+    trainable_mask_embedding: bool = False
+    valid_vocab_size: int = -1
+    gated_lora: bool = False
+    lora_rank: int = 64
+    lora_alpha: float = 128.0
+    lora_clean_stream: Literal["off", "shared"] = "off"
+    rotary_base: Optional[float] = None
+    rotary_percent: Optional[float] = None
+    seq_len_interpolation_factor: Optional[float] = None
+
+
+
+def _distill_chunk_losses(
+    noisy_chunk: Tensor,
+    clean_chunk: Tensor,
+    *,
+    temperature: float,
+    compute_kl: bool,
+    compute_rkl: bool,
+    compute_tv: bool,
+) -> tuple[Tensor, Tensor, Tensor]:
+    inv_temp = 1.0 / float(temperature)
+    with torch.no_grad():
+        log_p = F.log_softmax(clean_chunk.float() * inv_temp, dim=-1)
+        p = log_p.exp()
+    log_q = F.log_softmax(noisy_chunk.float() * inv_temp, dim=-1)
+    zero = noisy_chunk.new_zeros((), dtype=torch.float32)
+    kl_sum = (p * (log_p - log_q)).sum() if compute_kl else zero
+    if compute_rkl or compute_tv:
+        q = log_q.exp()
+        rkl_sum = (q * (log_q - log_p)).sum() if compute_rkl else zero
+        tv_sum = (0.5 * (q - p).abs()).sum() if compute_tv else zero
+    else:
+        rkl_sum = zero
+        tv_sum = zero
+    return kl_sum, rkl_sum, tv_sum
+
+
+def compute_chunked_clean_to_noisy_distill(
+    teacher_logits: Tensor,
+    student_logits: Tensor,
+    mask: Optional[Tensor] = None,
+    *,
+    valid_vocab_size: int = -1,
+    temperature: float = 1.0,
+    chunk_size: int = 512,
+    compute_kl: bool = True,
+    compute_rkl: bool = False,
+    compute_tv: bool = True,
+    use_checkpoint: bool = True,
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Compute token-chunked fp32 Forward KL, Reverse KL, and TV over valid vocab."""
+    if float(temperature) <= 0.0:
+        raise ValueError(f"distill temperature must be positive, got {temperature}")
+    if int(chunk_size) <= 0:
+        raise ValueError(f"distill chunk_size must be positive, got {chunk_size}")
+
+    vocab_dim = int(student_logits.size(-1))
+    if int(teacher_logits.size(-1)) != vocab_dim:
+        raise ValueError("teacher_logits and student_logits vocab dimensions must match")
+    v_limit = int(valid_vocab_size) if 0 < int(valid_vocab_size) < vocab_dim else vocab_dim
+
+    t_flat = teacher_logits.detach().reshape(-1, vocab_dim)
+    s_flat = student_logits.reshape(-1, vocab_dim)
+    if mask is not None:
+        flat_mask = mask.reshape(-1) > 0
+        t_sel = t_flat[flat_mask, :v_limit]
+        s_sel = s_flat[flat_mask, :v_limit]
+    else:
+        t_sel = t_flat[:, :v_limit]
+        s_sel = s_flat[:, :v_limit]
+
+    n_tok = int(s_sel.size(0))
+    if n_tok == 0:
+        zero = (student_logits.sum() * 0.0).float()
+        count = student_logits.new_zeros((), dtype=torch.float32)
+        return zero, zero, zero, count
+
+    kl_acc = student_logits.new_zeros((), dtype=torch.float32)
+    rkl_acc = student_logits.new_zeros((), dtype=torch.float32)
+    tv_acc = student_logits.new_zeros((), dtype=torch.float32)
+    step = int(chunk_size)
+    ckpt_active = bool(use_checkpoint and s_sel.requires_grad and torch.is_grad_enabled())
+
+    for start in range(0, n_tok, step):
+        end = min(start + step, n_tok)
+        c_chunk = t_sel[start:end]
+        n_chunk = s_sel[start:end]
+        if ckpt_active:
+            from torch.utils.checkpoint import checkpoint
+
+            kl_c, rkl_c, tv_c = checkpoint(
+                _distill_chunk_losses,
+                n_chunk,
+                c_chunk,
+                temperature=float(temperature),
+                compute_kl=bool(compute_kl),
+                compute_rkl=bool(compute_rkl),
+                compute_tv=bool(compute_tv),
+                use_reentrant=False,
+            )
+        else:
+            kl_c, rkl_c, tv_c = _distill_chunk_losses(
+                n_chunk,
+                c_chunk,
+                temperature=float(temperature),
+                compute_kl=bool(compute_kl),
+                compute_rkl=bool(compute_rkl),
+                compute_tv=bool(compute_tv),
+            )
+        if compute_kl:
+            kl_acc = kl_acc + kl_c
+        if compute_rkl:
+            rkl_acc = rkl_acc + rkl_c
+        if compute_tv:
+            tv_acc = tv_acc + tv_c
+
+    denom = float(n_tok)
+    count = student_logits.new_tensor(denom, dtype=torch.float32)
+    return kl_acc / denom, rkl_acc / denom, tv_acc / denom, count
 
 
 class DiffARModel(LanguageModule):
@@ -1713,11 +1902,11 @@ class DiffARModel(LanguageModule):
         if diffar_config.clean_compression == "none" and diffar_config.clean_compression_rate != 1:
             raise ValueError("--diffar-clean-compression-rate must be 1 when compression is 'none'")
         if (
-            diffar_config.decoder_conditioning == "prefix+cs+ar"
+            diffar_config.decoder_conditioning in CAUSAL_CLEAN_ENCODER_MODES
             and diffar_config.clean_compression != "none"
         ):
             raise ValueError(
-                "--diffar-decoder-conditioning prefix+cs+ar "
+                f"--diffar-decoder-conditioning {diffar_config.decoder_conditioning} "
                 "requires --diffar-clean-compression none"
             )
         if diffar_config.clean_compression != "none":
@@ -1742,7 +1931,7 @@ class DiffARModel(LanguageModule):
         self.share_embeddings_and_output_weights = diffar_config.share_embeddings_and_output_weights
         self.parallel_output = diffar_config.parallel_output
         self.model_type = ModelType.encoder_or_decoder
-        self.xattn_needed = True
+        self.xattn_needed = diffar_config.decoder_conditioning not in SELF_ATTN_DECODER_MODES
         self.attention_backend = diffar_config.attention_backend
 
         if pg_collection is None:
@@ -1785,14 +1974,27 @@ class DiffARModel(LanguageModule):
                 if getattr(self.config, "multi_latent_attention", False)
                 else self.config.kv_channels
             )
+            rotary_base = (
+                float(diffar_config.rotary_base)
+                if diffar_config.rotary_base is not None
+                else float(getattr(self.config, "rotary_base", 10000.0))
+            )
+            rotary_percent = (
+                float(diffar_config.rotary_percent)
+                if diffar_config.rotary_percent is not None
+                else float(getattr(self.config, "rotary_percent", 1.0))
+            )
+            seq_len_interp = (
+                diffar_config.seq_len_interpolation_factor
+                if diffar_config.seq_len_interpolation_factor is not None
+                else getattr(self.config, "seq_len_interpolation_factor", None)
+            )
             self.rotary_pos_emb = RotaryEmbedding(
                 kv_channels=rotary_kv_channels,
-                rotary_percent=getattr(self.config, "rotary_percent", 1.0),
+                rotary_percent=rotary_percent,
                 rotary_interleaved=self.config.rotary_interleaved,
-                seq_len_interpolation_factor=getattr(
-                    self.config, "seq_len_interpolation_factor", None
-                ),
-                rotary_base=getattr(self.config, "rotary_base", 10000),
+                seq_len_interpolation_factor=seq_len_interp,
+                rotary_base=rotary_base,
                 use_cpu_initialization=self.config.use_cpu_initialization,
                 cp_group=pg_collection.cp,
             )
@@ -1822,7 +2024,7 @@ class DiffARModel(LanguageModule):
                 total_layers=diffar_config.encoder_num_layers + diffar_config.decoder_num_layers,
             ),
             pre_process=True,
-            post_process=True,
+            post_process=diffar_config.encoder_final_norm,
             pg_collection=pg_collection,
         )
         self.decoder = TransformerBlock(
@@ -1836,11 +2038,35 @@ class DiffARModel(LanguageModule):
                 qk_layernorm=getattr(self.config, "qk_layernorm", False),
                 stack_offset=diffar_config.encoder_num_layers,
                 total_layers=diffar_config.encoder_num_layers + diffar_config.decoder_num_layers,
+                use_self_attention=(diffar_config.decoder_conditioning in SELF_ATTN_DECODER_MODES),
             ),
             pre_process=True,
             post_process=True,
             pg_collection=pg_collection,
         )
+
+        if diffar_config.decoder_conditioning in FUSE_CONDITIONING_MODES:
+            hidden_size = self.config.hidden_size
+            eps = float(getattr(self.config, "layernorm_epsilon", 1e-6))
+            base_std = float(getattr(self.config, "init_method_std", 0.02))
+            total_layers = max(1, diffar_config.encoder_num_layers + diffar_config.decoder_num_layers)
+            param_dtype = getattr(self.config, "params_dtype", None)
+            self.fuse_norm = nn.RMSNorm(hidden_size, eps=eps, dtype=param_dtype)
+            self.fuse_proj = nn.Linear(hidden_size, hidden_size, bias=False, dtype=param_dtype)
+            if diffar_config.fuse_zero_init:
+                nn.init.zeros_(self.fuse_proj.weight)
+            else:
+                nn.init.normal_(
+                    self.fuse_proj.weight,
+                    mean=0.0,
+                    std=base_std / ((2.0 * float(total_layers)) ** 0.5),
+                )
+            self.fuse_null_emb = nn.Parameter(torch.empty(hidden_size, dtype=param_dtype))
+            nn.init.normal_(self.fuse_null_emb, mean=0.0, std=base_std)
+        else:
+            self.fuse_norm = None
+            self.fuse_proj = None
+            self.fuse_null_emb = None
 
         if self.post_process:
             self.lm_head = T5LMHead(
@@ -1853,16 +2079,51 @@ class DiffARModel(LanguageModule):
             )
             self.output_layer = self.lm_head.output_layer
 
+        if self.pre_process and diffar_config.trainable_mask_embedding:
+            param_dtype = getattr(self.config, "params_dtype", None)
+            self.mask_embedding = nn.Parameter(
+                torch.empty(self.config.hidden_size, dtype=param_dtype)
+            )
+            nn.init.normal_(
+                self.mask_embedding,
+                mean=0.0,
+                std=float(getattr(self.config, "init_method_std", 0.02)),
+            )
+        else:
+            self.mask_embedding = None
+
         if self.pre_process or self.post_process:
             self.setup_embeddings_and_output_layer()
+
+        if diffar_config.gated_lora:
+            self.lora_stream_state: Optional[LoRAStreamState] = apply_stream_routed_gated_lora(
+                self,
+                rank=diffar_config.lora_rank,
+                alpha=diffar_config.lora_alpha,
+                clean_stream=diffar_config.lora_clean_stream,
+            )
+        else:
+            self.lora_stream_state = None
 
     def set_input_tensor(self, input_tensor) -> None:
         """Compatibility hook for Megatron pipeline schedules."""
         self.input_tensor = input_tensor
 
+    def lora_stream_context(self, clean_len: int):
+        return _lora_stream_ctx(getattr(self, "lora_stream_state", None), clean_len)
+
+    def _apply_mask_embedding(self, embedded: Tensor, input_ids: Tensor) -> Tensor:
+        mask_param = getattr(self, "mask_embedding", None)
+        if mask_param is None:
+            return embedded
+        is_mask = (input_ids == int(self.diffar_config.mask_token_id)).transpose(0, 1).unsqueeze(-1)
+        mask_vec = mask_param.to(dtype=embedded.dtype, device=embedded.device)
+        return torch.where(is_mask, mask_vec, embedded)
+
     def _embed(self, input_ids: Tensor) -> Tensor:
         position_ids = diffar_position_ids(input_ids)
-        return self.embedding(input_ids=input_ids, position_ids=position_ids)
+        embedded = self.embedding(input_ids=input_ids, position_ids=position_ids)
+        return self._apply_mask_embedding(embedded, input_ids)
 
     def _embed_with_position_offset(self, input_ids: Tensor, position_offset: int = 0) -> Tensor:
         if position_offset == 0:
@@ -1873,7 +2134,8 @@ class DiffARModel(LanguageModule):
             dtype=torch.long,
             device=input_ids.device,
         ).unsqueeze(0)
-        return self.embedding(input_ids=input_ids, position_ids=position_ids.expand_as(input_ids))
+        embedded = self.embedding(input_ids=input_ids, position_ids=position_ids.expand_as(input_ids))
+        return self._apply_mask_embedding(embedded, input_ids)
 
     def _rope(self, seq_len: int) -> Optional[Tensor]:
         if self.position_embedding_type != "rope":
@@ -1932,11 +2194,12 @@ class DiffARModel(LanguageModule):
             encoder_rope = torch.cat([clean_rope, base_rope], dim=0)
             rotary_pos_emb = (encoder_rope, encoder_rope)
 
-        encoder_hidden = self.encoder(
-            hidden_states=encoder_input,
-            attention_mask=encoder_attention_mask,
-            rotary_pos_emb=rotary_pos_emb,
-        )
+        with self.lora_stream_context(clean_input.size(0)):
+            encoder_hidden = self.encoder(
+                hidden_states=encoder_input,
+                attention_mask=encoder_attention_mask,
+                rotary_pos_emb=rotary_pos_emb,
+            )
         clean_len = clean_input.size(0)
         return encoder_hidden[:clean_len], encoder_hidden[clean_len:]
 
@@ -1948,18 +2211,54 @@ class DiffARModel(LanguageModule):
     ) -> Tensor:
         return self._encode_streams(clean_input_ids, noisy_input_ids, encoder_attention_mask)[1]
 
+    def _fuse_noisy_hidden_from_embed(
+        self,
+        encoder_hidden_states: Tensor,
+        prev_embed: Tensor,
+        prev_is_null: Optional[Tensor] = None,
+    ) -> Tensor:
+        """Coordinate-preserving residual fusion: U_n^(0) = H_n + W_prev(RMSNorm(e_prev))."""
+        if self.fuse_norm is None or self.fuse_proj is None or self.fuse_null_emb is None:
+            raise RuntimeError("Residual fuse layers are only initialized for fuse+* conditioning modes")
+        if prev_is_null is not None:
+            if prev_is_null.shape == (encoder_hidden_states.size(1), encoder_hidden_states.size(0)):
+                null_mask = prev_is_null.transpose(0, 1).unsqueeze(-1)
+            elif prev_is_null.shape == (encoder_hidden_states.size(0), encoder_hidden_states.size(1)):
+                null_mask = prev_is_null.unsqueeze(-1)
+            else:
+                raise ValueError(
+                    f"prev_is_null shape {tuple(prev_is_null.shape)} does not match "
+                    f"encoder_hidden_states {(encoder_hidden_states.size(0), encoder_hidden_states.size(1))}"
+                )
+            null_vec = self.fuse_null_emb.to(dtype=prev_embed.dtype, device=prev_embed.device)
+            prev_embed = torch.where(null_mask, null_vec, prev_embed)
+        return encoder_hidden_states + self.fuse_proj(self.fuse_norm(prev_embed))
+
+    def _fuse_noisy_hidden(
+        self,
+        encoder_hidden_states: Tensor,
+        prev_input_ids: Tensor,
+        prev_is_null: Optional[Tensor] = None,
+        noisy_position_offset: int = 0,
+    ) -> Tensor:
+        prev_embed = self._embed_with_position_offset(prev_input_ids, noisy_position_offset)
+        return self._fuse_noisy_hidden_from_embed(encoder_hidden_states, prev_embed, prev_is_null)
+
     def _decode(
         self,
         decoder_input_ids: Optional[Tensor],
         encoder_hidden_states: Tensor,
-        decoder_attention_mask: Tensor,
+        decoder_attention_mask: Tensor | FlexAttentionMask | MagiAttentionMask,
         prefix_input_ids: Optional[Tensor] = None,
         clean_encoder_hidden_states: Optional[Tensor] = None,
         noisy_position_offset: int = 0,
+        prev_input_ids: Optional[Tensor] = None,
+        prev_is_null: Optional[Tensor] = None,
     ) -> Tensor:
         conditioning = self.diffar_config.decoder_conditioning
         seq_len = encoder_hidden_states.size(0)
         clean_len = 0
+        context: Optional[Tensor] = None
 
         if conditioning == "tok":
             if decoder_input_ids is None:
@@ -1993,7 +2292,34 @@ class DiffARModel(LanguageModule):
                 raise ValueError("prefix_input_ids must match encoder hidden sequence length")
             decoder_input = encoder_hidden_states
             context = self._embed_with_position_offset(prefix_input_ids, noisy_position_offset)
-        elif conditioning in {"prefix+cl", *CLEAN_STREAM_CONDITIONING_MODES}:
+        elif conditioning in FUSE_CONDITIONING_MODES:
+            if clean_encoder_hidden_states is None:
+                raise ValueError(
+                    "clean_encoder_hidden_states is required for "
+                    f"{conditioning} conditioning"
+                )
+            if prev_input_ids is None:
+                if prefix_input_ids is None:
+                    raise ValueError(
+                        f"prev_input_ids or prefix_input_ids is required for {conditioning} conditioning"
+                    )
+                if prefix_input_ids.size(1) != seq_len:
+                    raise ValueError("prefix_input_ids must match encoder hidden sequence length")
+                prev_input_ids, prev_is_null = build_prev_token_ids_and_null_mask(
+                    prefix_input_ids, eod_token_id=self.diffar_config.eod_token_id
+                )
+            elif prev_input_ids.size(1) != seq_len:
+                raise ValueError("prev_input_ids must match encoder hidden sequence length")
+            fused_noisy = self._fuse_noisy_hidden(
+                encoder_hidden_states,
+                prev_input_ids,
+                prev_is_null=prev_is_null,
+                noisy_position_offset=noisy_position_offset,
+            )
+            clean_len = clean_encoder_hidden_states.size(0)
+            decoder_input = torch.cat([clean_encoder_hidden_states, fused_noisy], dim=0)
+            context = None
+        elif conditioning in {"prefix+cl", "prefix+cs", "prefix+cs+ar"}:
             if prefix_input_ids is None:
                 raise ValueError(
                     f"prefix_input_ids is required for {conditioning} conditioning"
@@ -2036,7 +2362,10 @@ class DiffARModel(LanguageModule):
                         : clean_len * self.diffar_config.clean_compression_rate :
                         self.diffar_config.clean_compression_rate
                     ]
-                if conditioning in {"prefix+cl", "tok+cl"}:
+                if conditioning == "fuse+cs+ar":
+                    query_rope = torch.cat([clean_rope, noisy_rope], dim=0)
+                    fused_kv_rope = query_rope
+                elif conditioning in {"prefix+cl", "tok+cl"}:
                     query_rope = noisy_rope
                     fused_kv_rope = torch.cat([clean_rope, noisy_rope, noisy_rope], dim=0)
                 else:
@@ -2047,13 +2376,25 @@ class DiffARModel(LanguageModule):
                 fused_kv_rope = torch.cat([noisy_rope, noisy_rope], dim=0)
             rotary_pos_emb = (query_rope, fused_kv_rope)
 
-        return self.decoder(
-            hidden_states=decoder_input,
-            attention_mask=None,
-            context=context,
-            context_mask=decoder_attention_mask,
-            rotary_pos_emb=rotary_pos_emb,
+        lora_clean_len = (
+            clean_len
+            if conditioning in (SELF_ATTN_DECODER_MODES | {"prefix+cs", "prefix+cs+ar"})
+            else 0
         )
+        with self.lora_stream_context(lora_clean_len):
+            if conditioning in SELF_ATTN_DECODER_MODES:
+                return self.decoder(
+                    hidden_states=decoder_input,
+                    attention_mask=decoder_attention_mask,
+                    rotary_pos_emb=rotary_pos_emb,
+                )
+            return self.decoder(
+                hidden_states=decoder_input,
+                attention_mask=None,
+                context=context,
+                context_mask=decoder_attention_mask,
+                rotary_pos_emb=rotary_pos_emb,
+            )
 
     def forward(
         self,
@@ -2067,14 +2408,23 @@ class DiffARModel(LanguageModule):
         return_logits: bool = False,
         return_clean_stream_logits: bool = False,
         noisy_stream_only: bool = False,
+        prev_input_ids: Optional[Tensor] = None,
+        prev_is_null: Optional[Tensor] = None,
+        distill_kl_weight: float = 0.0,
+        distill_rkl_weight: float = 0.0,
+        distill_tv_weight: float = 0.0,
+        distill_temperature: float = 1.0,
+        distill_chunk_size: int = 512,
+        distill_mask: Optional[Tensor] = None,
+        ce_requires_grad: bool = True,
     ) -> Tensor:
         conditioning = self.diffar_config.decoder_conditioning
         clean_stream_mode = conditioning in CLEAN_STREAM_CONDITIONING_MODES
-        causal_clean_stream_mode = conditioning == "prefix+cs+ar"
+        causal_clean_stream_mode = conditioning in CAUSAL_CLEAN_ENCODER_MODES
         if return_clean_stream_logits and not causal_clean_stream_mode:
             raise ValueError(
                 "return_clean_stream_logits is only supported for "
-                "prefix+cs+ar"
+                "prefix+cs+ar or fuse+cs+ar"
             )
         if self.diffar_config.decoder_conditioning in {"prefix+cl", "tok+cl"} | CLEAN_STREAM_CONDITIONING_MODES:
             clean_encoder_hidden_states, encoder_hidden_states = self._encode_streams(
@@ -2103,6 +2453,8 @@ class DiffARModel(LanguageModule):
                 decoder_attention_mask,
                 prefix_input_ids=prefix_input_ids,
                 clean_encoder_hidden_states=clean_encoder_hidden_states,
+                prev_input_ids=prev_input_ids,
+                prev_is_null=prev_is_null,
             )
         dual_stream_decoder_logits = False
         if clean_stream_mode:
@@ -2124,7 +2476,7 @@ class DiffARModel(LanguageModule):
         if noisy_stream_only:
             if not causal_clean_stream_mode:
                 raise ValueError(
-                    "noisy_stream_only is only valid for prefix+cs+ar"
+                    "noisy_stream_only is only valid for prefix+cs+ar or fuse+cs+ar"
                 )
             if lm_labels is not None and lm_labels.size(1) != decoder_hidden_states.size(0):
                 raise ValueError(
@@ -2135,16 +2487,116 @@ class DiffARModel(LanguageModule):
             return decoder_hidden_states
 
         output_weight = self.shared_embedding_or_output_weight()
-        lm_logits = self.lm_head(decoder_hidden_states, word_embeddings_weight=output_weight)
+        distill_enabled = (
+            float(distill_kl_weight) > 0.0
+            or float(distill_rkl_weight) > 0.0
+            or float(distill_tv_weight) > 0.0
+        )
+        valid_vocab_size = int(getattr(self.diffar_config, "valid_vocab_size", -1))
+        tp_world = (
+            parallel_state.get_tensor_model_parallel_world_size()
+            if torch.distributed.is_initialized()
+            else 1
+        )
+        if distill_enabled:
+            if not dual_stream_decoder_logits or clean_hidden_len <= 1:
+                raise ValueError(
+                    "Clean->noisy self-distillation requires dual-stream logits with seq_len >= 2"
+                )
+            if tp_world != 1:
+                raise ValueError(
+                    "Clean->noisy self-distillation currently requires tensor_model_parallel_size == 1"
+                )
+
         if lm_labels is None:
+            lm_logits = self.lm_head(decoder_hidden_states, word_embeddings_weight=output_weight)
             if return_clean_stream_logits:
                 lm_logits = lm_logits[:clean_hidden_len]
             return lm_logits.transpose(0, 1).contiguous()
-        lm_loss = self.compute_language_model_loss(lm_labels, lm_logits)
+
+        if distill_enabled and not ce_requires_grad:
+            # Pure self-distillation: skip lm_head backward on clean stream and skip fp32 CE backward graph.
+            with torch.no_grad():
+                clean_lm_logits = self.lm_head(
+                    decoder_hidden_states[:clean_hidden_len],
+                    word_embeddings_weight=output_weight,
+                )
+            noisy_lm_logits = self.lm_head(
+                decoder_hidden_states[clean_hidden_len:],
+                word_embeddings_weight=output_weight,
+            )
+            aligned_mask = (
+                distill_mask[:, 1:]
+                if distill_mask is not None
+                else None
+            )
+            kl_mean, rkl_mean, tv_mean, distill_count = compute_chunked_clean_to_noisy_distill(
+                clean_lm_logits[:-1].transpose(0, 1),
+                noisy_lm_logits[1:].transpose(0, 1),
+                aligned_mask,
+                valid_vocab_size=valid_vocab_size,
+                temperature=float(distill_temperature),
+                chunk_size=int(distill_chunk_size),
+                compute_kl=float(distill_kl_weight) > 0.0,
+                compute_rkl=float(distill_rkl_weight) > 0.0,
+                compute_tv=float(distill_tv_weight) > 0.0,
+                use_checkpoint=True,
+            )
+            with torch.no_grad():
+                if 0 < valid_vocab_size < self.diffar_config.vocab_size and tp_world != 1:
+                    raise ValueError(
+                        "--diffar-valid-vocab-size masking currently requires tensor_model_parallel_size == 1"
+                    )
+                ce_chunks = []
+                ce_step = max(1, int(distill_chunk_size))
+                label_offset = 0
+                for stream_logits in (clean_lm_logits, noisy_lm_logits.detach()):
+                    stream_len = int(stream_logits.size(0))
+                    for s_idx in range(0, stream_len, ce_step):
+                        e_idx = min(s_idx + ce_step, stream_len)
+                        chunk_logits = stream_logits[s_idx:e_idx]
+                        if 0 < valid_vocab_size < self.diffar_config.vocab_size:
+                            chunk_logits = chunk_logits.clone()
+                            chunk_logits[..., valid_vocab_size:] = float("-inf")
+                        chunk_labels = lm_labels[:, label_offset + s_idx : label_offset + e_idx]
+                        ce_chunks.append(self.compute_language_model_loss(chunk_labels, chunk_logits))
+                    label_offset += stream_len
+                lm_loss = torch.cat(ce_chunks, dim=1)
+            return lm_loss, kl_mean, rkl_mean, tv_mean, distill_count
+
+        lm_logits = self.lm_head(decoder_hidden_states, word_embeddings_weight=output_weight)
+        distill_outputs = None
+        if distill_enabled:
+            aligned_mask = (
+                distill_mask[:, 1:]
+                if distill_mask is not None
+                else None
+            )
+            distill_outputs = compute_chunked_clean_to_noisy_distill(
+                lm_logits[: clean_hidden_len - 1].transpose(0, 1),
+                lm_logits[clean_hidden_len + 1 :].transpose(0, 1),
+                aligned_mask,
+                valid_vocab_size=valid_vocab_size,
+                temperature=float(distill_temperature),
+                chunk_size=int(distill_chunk_size),
+                compute_kl=float(distill_kl_weight) > 0.0,
+                compute_rkl=float(distill_rkl_weight) > 0.0,
+                compute_tv=float(distill_tv_weight) > 0.0,
+                use_checkpoint=True,
+            )
+        if 0 < valid_vocab_size < self.diffar_config.vocab_size:
+            if tp_world != 1:
+                raise ValueError(
+                    "--diffar-valid-vocab-size masking currently requires tensor_model_parallel_size == 1"
+                )
+            lm_logits = lm_logits.clone()
+            lm_logits[..., valid_vocab_size:] = float("-inf")
         if return_logits:
-            returned_logits = lm_logits
-            if dual_stream_decoder_logits:
-                returned_logits = returned_logits[clean_hidden_len:]
+            returned_logits = lm_logits[clean_hidden_len:].clone() if dual_stream_decoder_logits else lm_logits.clone()
+        lm_loss = self.compute_language_model_loss(lm_labels, lm_logits)
+        if distill_outputs is not None:
+            return (lm_loss, *distill_outputs)
+        if return_logits:
             return lm_loss, returned_logits.transpose(0, 1).contiguous()
         return lm_loss
 
@@ -2182,6 +2634,22 @@ def build_diffar_model_from_args(args, config: TransformerConfig) -> DiffARModel
         clean_qformer_num_layers=getattr(args, "diffar_clean_qformer_num_layers", 1),
         clean_qformer_use_kv_cache=getattr(args, "diffar_clean_qformer_use_kv_cache", False),
         mdlm_no_decoder=getattr(args, "diffar_mdlm_no_decoder", False),
+        eod_token_id=int(getattr(args, "diffar_eod_token_id", -1)),
+        fuse_zero_init=bool(getattr(args, "diffar_fuse_zero_init", False)),
+        encoder_final_norm=not bool(getattr(args, "diffar_no_encoder_final_norm", False)),
+        trainable_mask_embedding=bool(getattr(args, "diffar_trainable_mask_embedding", False)),
+        valid_vocab_size=int(getattr(args, "diffar_valid_vocab_size", -1)),
+        gated_lora=bool(getattr(args, "diffar_gated_lora", False)),
+        lora_rank=int(getattr(args, "diffar_lora_rank", 64)),
+        lora_alpha=float(getattr(args, "diffar_lora_alpha", 128.0)),
+        lora_clean_stream=str(getattr(args, "diffar_lora_clean_stream", "off")),
+        rotary_base=float(getattr(args, "rotary_base", getattr(config, "rotary_base", 10000.0))),
+        rotary_percent=float(getattr(args, "rotary_percent", getattr(config, "rotary_percent", 1.0))),
+        seq_len_interpolation_factor=getattr(
+            args,
+            "seq_len_interpolation_factor",
+            getattr(config, "seq_len_interpolation_factor", None),
+        ),
     )
     total_layers = diffar_config.encoder_num_layers + diffar_config.decoder_num_layers
     encoder_config.diffar_moe_layer_offset = 0

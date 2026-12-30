@@ -232,6 +232,7 @@ def _run_stride_validation(model, tokenizer, args, device) -> dict:
             args.sample_use_kv_cache = True
             args.sample_use_encoder_kv_cache = True
             args.diffar_refresh_mode = "block"
+            args.diffar_refresh_stride = 0
             stock_ids, stock_logits = _capture_step_logits(lambda: STOCK_GENERATE(model, prompt, tokenizer, args), prompt)
             args.sample_use_kv_cache = False
             args.sample_use_encoder_kv_cache = False
@@ -378,7 +379,7 @@ def _run_stride_validation(model, tokenizer, args, device) -> dict:
         bm.print_rank_0(f"[stride-validate] prefix visibility check: {json.dumps(visibility)}")
     endpoint_checks = [p for p in checks if p["exact_match"] is not None]
     summary = {
-        "conditioning": bm.BLOCK_REFRESH_CONDITIONING,
+        "conditioning": args.diffar_decoder_conditioning,
         "generation": "greedy (temperature 0, top-k 0, top-p 1)",
         "validator": "stride: endpoints vs stock samplers, every K vs coarse-to-fine scorer forward",
         "new_tokens_per_prompt": new_tokens,
@@ -431,11 +432,6 @@ def _add_stride_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
     parser = _stock_add_validation_args(parser)
     parser.__class__ = _StrideParser  # Megatron only calls parser.parse_args() on it afterwards
     group = parser.add_argument_group("stride-k refresh")
-    group.add_argument(
-        "--diffar-refresh-stride", type=int, default=None,
-        help="Re-encode the current block before the decoder step at block offsets residual + K, residual + 2K, ... "
-             "(always at a block's first decoder step). Default: block size (= stock block refresh).",
-    )
     group.add_argument("--stride-validate", action="store_true",
                        help="Greedy validation (endpoints vs stock samplers, every K vs the scorer forward) "
                             "before benchmarking; report goes to --validation-output-path.")

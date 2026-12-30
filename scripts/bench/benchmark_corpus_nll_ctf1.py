@@ -42,12 +42,21 @@ import megatron_diffar.lm_eval_adapter as bridge
 from megatron.training import get_args
 from megatron.training import initialize_megatron
 from megatron.core.datasets.indexed_dataset import IndexedDataset
+from megatron.core.tokenizers.utils.build_tokenizer import build_tokenizer
 
 from megatron_diffar.masks import (
     make_causal_clean_encoder_flex_attention_mask,
     make_decoder_causal_clean_stream_flex_attention_mask,
+    make_decoder_fuse_cs_ar_flex_attention_mask,
 )
+from megatron_diffar.model import CAUSAL_CLEAN_ENCODER_MODES
 from megatron_diffar.data import shift_right_per_block
+
+
+def _make_bench_decoder_mask(seq_len: int, block: int, batch: int, args, device):
+    if args.diffar_decoder_conditioning == "fuse+cs+ar":
+        return make_decoder_fuse_cs_ar_flex_attention_mask(seq_len, block, batch, device=device)
+    return make_decoder_causal_clean_stream_flex_attention_mask(seq_len, block, batch, device=device)
 
 
 DEFAULT_DATA_PREFIX = os.environ.get("DATA_PATH", os.environ.get("DATA_ROOT", ""))
@@ -170,9 +179,7 @@ def _score_diffar_ctf(model, clean: torch.Tensor, args, device):
     encoder_mask = make_causal_clean_encoder_flex_attention_mask(
         seq_len, block, batch, device=device
     )
-    decoder_mask = make_decoder_causal_clean_stream_flex_attention_mask(
-        seq_len, block, batch, device=device
-    )
+    decoder_mask = _make_bench_decoder_mask(seq_len, block, batch, args, device)
 
     nll_sum = torch.zeros(batch, dtype=torch.float64, device=device)
     scored_count = 0
@@ -202,15 +209,15 @@ def _score_diffar_ctf(model, clean: torch.Tensor, args, device):
         )
         # Rowwise log-softmax restricted to the scored positions (identical math
         # to the eval bridge, without materializing the full [b, s, v] float32).
-        flat = logits[score_mask].float()
-        log_probs = F.log_softmax(flat, dim=-1)
+        flat = logits[score_mask]
+        log_probs = _masked_log_softmax(flat, args)
         targets = clean[score_mask]
         token_nll = -log_probs.gather(1, targets.unsqueeze(1)).squeeze(1)
-        # Per-row accumulation (a 0-dim .sum() would broadcast the batch total
-        # into every row).
-        nll_sum += token_nll.double()
+        # Per-row scatter-add (for k>1, token_nll has length B*k, not B).
+        row_idx = score_mask.nonzero(as_tuple=False)[:, 0]
+        nll_sum.index_add_(0, row_idx, token_nll.double())
         # record per-position values in reveal order (uniform rows: left to right)
-        row_of = score_mask.nonzero(as_tuple=False)[:, 0].tolist()
+        row_of = row_idx.tolist()
         for row, value in zip(row_of, token_nll.tolist()):
             per_position[row].append(float(value))
         scored_count += int(score_mask.sum().item())
@@ -225,6 +232,15 @@ def _score_diffar_ctf(model, clean: torch.Tensor, args, device):
     return nll_sum, scored_count, iterations, per_position
 
 
+def _masked_log_softmax(logits: torch.Tensor, args) -> torch.Tensor:
+    logits_f = logits.float()
+    valid_vocab = int(getattr(args, "diffar_valid_vocab_size", -1))
+    if 0 < valid_vocab < logits_f.size(-1):
+        logits_f = logits_f.clone()
+        logits_f[..., valid_vocab:] = float("-inf")
+    return F.log_softmax(logits_f, dim=-1)
+
+
 def _score_diffar_clean_stream(model, clean: torch.Tensor, args, device):
     """Single-forward clean-stream (pure AR over clean latents) NLL on the same span."""
     block = int(args.diffar_block_size)
@@ -234,9 +250,7 @@ def _score_diffar_clean_stream(model, clean: torch.Tensor, args, device):
     encoder_mask = make_causal_clean_encoder_flex_attention_mask(
         seq_len, block, batch, device=device
     )
-    decoder_mask = make_decoder_causal_clean_stream_flex_attention_mask(
-        seq_len, block, batch, device=device
-    )
+    decoder_mask = _make_bench_decoder_mask(seq_len, block, batch, args, device)
     logits = model(
         clean_input_ids=clean,
         noisy_input_ids=clean.clone(),
@@ -247,7 +261,7 @@ def _score_diffar_clean_stream(model, clean: torch.Tensor, args, device):
         lm_labels=None,
         return_clean_stream_logits=True,
     )
-    log_probs = F.log_softmax(logits[:, block - 1 : seq_len - 1, :].float(), dim=-1)
+    log_probs = _masked_log_softmax(logits[:, block - 1 : seq_len - 1, :], args)
     targets = clean[:, block:seq_len]
     tok_lp = log_probs.gather(2, targets.unsqueeze(2)).squeeze(2)
     return -tok_lp.sum(dim=1).double(), int(targets.numel())
@@ -269,9 +283,7 @@ def _score_diffar_training_corruption(model, clean: torch.Tensor, args, device, 
     encoder_mask = make_causal_clean_encoder_flex_attention_mask(
         seq_len, block, batch, device=device
     )
-    decoder_mask = make_decoder_causal_clean_stream_flex_attention_mask(
-        seq_len, block, batch, device=device
-    )
+    decoder_mask = _make_bench_decoder_mask(seq_len, block, batch, args, device)
 
     rates = torch.rand(batch, seq_len // block, 1, generator=generator).to(device)
     blocks = clean.view(batch, seq_len // block, block)
@@ -296,7 +308,7 @@ def _score_diffar_training_corruption(model, clean: torch.Tensor, args, device, 
         prefix_input_ids=clean,
         lm_labels=None,
     )
-    log_probs = F.log_softmax(logits.float(), dim=-1)
+    log_probs = _masked_log_softmax(logits, args)
     tok_lp = log_probs.gather(2, clean.unsqueeze(2)).squeeze(2)
     nll = -(tok_lp * eval_mask.float()).sum(dim=1)
     per_row_counts = eval_mask.sum(dim=1)
@@ -340,6 +352,15 @@ def main() -> None:
             args.num_layers = encoder_layers
         else:
             args.num_layers = encoder_layers + decoder_layers
+        if int(getattr(args, "diffar_eod_token_id", -1)) == -1:
+            tokenizer = build_tokenizer(args)
+            eod = getattr(tokenizer, "eod", None)
+            args.diffar_eod_token_id = int(eod) if eod is not None else -2
+            if rank == 0:
+                print(
+                    f"[bench] auto-resolved diffar_eod_token_id={args.diffar_eod_token_id}",
+                    flush=True,
+                )
 
     torch.manual_seed(int(args.bench_seed) + rank)
 
@@ -372,8 +393,9 @@ def main() -> None:
                 nll, count, iters, per_pos = _score_diffar_ctf(model, clean, args, device)
                 extra = None
                 tc_nll, tc_count = None, None
-                if args.bench_also_clean_stream and args.diffar_decoder_conditioning == (
-                    "prefix+cs+ar"
+                if (
+                    args.bench_also_clean_stream
+                    and args.diffar_decoder_conditioning in CAUSAL_CLEAN_ENCODER_MODES
                 ):
                     cs_nll, _ = _score_diffar_clean_stream(model, clean, args, device)
                     extra = cs_nll.tolist()

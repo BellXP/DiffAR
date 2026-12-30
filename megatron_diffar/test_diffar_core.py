@@ -21,7 +21,11 @@ MEGATRON_ROOT = PROJECT_ROOT / "third_party" / "Megatron-LM"
 if MEGATRON_ROOT.is_dir() and str(MEGATRON_ROOT) not in sys.path:
     sys.path.insert(0, str(MEGATRON_ROOT))
 
-from megatron_diffar.data import sample_noisy_per_block, shift_right_per_block  # noqa: E402
+from megatron_diffar.data import (  # noqa: E402
+    build_prev_token_ids_and_null_mask,
+    sample_noisy_per_block,
+    shift_right_per_block,
+)
 from megatron_diffar.masks import (  # noqa: E402
     MAGI_ATTN_CAUSAL,
     MAGI_ATTN_FULL,
@@ -41,6 +45,9 @@ from megatron_diffar.masks import (  # noqa: E402
     make_decoder_clean_stream_allowed_mask,
     make_decoder_clean_stream_attention_mask,
     make_decoder_clean_stream_magi_attention_mask,
+    make_decoder_fuse_cs_ar_allowed_mask,
+    make_decoder_fuse_cs_ar_attention_mask,
+    make_decoder_fuse_cs_ar_magi_attention_mask,
     make_decoder_magi_attention_mask,
     make_decoder_prefix_allowed_mask,
     make_decoder_prefix_attention_mask,
@@ -1548,6 +1555,309 @@ class TestEarlyExitExactParity(unittest.TestCase):
             self.assertEqual(len(eos_logits), expected_stop_len, f"EOS decoder calls != {expected_stop_len} for {label}")
             self.assertTrue(torch.equal(eos_out, ref_out[:, : 4 + expected_stop_len]))
 
+
+class TestFuseCsArCore(unittest.TestCase):
+    """CPU tests for 2-stream residual Fuse (`fuse+cs+ar`) masks, model, and parity."""
+
+    @staticmethod
+    def _ensure_parallel_state() -> None:
+        import torch.distributed as dist
+        from megatron.core import parallel_state
+
+        if not dist.is_initialized():
+            dist.init_process_group(
+                backend="gloo",
+                store=dist.HashStore(),
+                rank=0,
+                world_size=1,
+            )
+        if not parallel_state.model_parallel_is_initialized():
+            parallel_state.initialize_model_parallel(
+                tensor_model_parallel_size=1,
+                pipeline_model_parallel_size=1,
+            )
+
+    @staticmethod
+    def _make_tiny_fuse_model(
+        *,
+        block_size: int = 8,
+        seq_len: int = 32,
+        vocab_size: int = 64,
+        eod_token_id: int = 2,
+    ):
+        import torch.nn.functional as F
+        from megatron.core.transformer.torch_norm import WrappedTorchNorm
+        from megatron.core.transformer.transformer_config import TransformerConfig
+        import megatron_diffar.model as diffar_model_mod
+        from megatron_diffar.model import DiffARModel, DiffARModelConfig
+
+        TestFuseCsArCore._ensure_parallel_state()
+        torch.manual_seed(1234)
+        cfg_kwargs = dict(
+            num_layers=2,
+            hidden_size=64,
+            ffn_hidden_size=128,
+            num_attention_heads=2,
+            kv_channels=32,
+            attention_dropout=0.0,
+            hidden_dropout=0.0,
+            add_bias_linear=False,
+            normalization="RMSNorm",
+            layernorm_epsilon=1e-6,
+            gated_linear_unit=True,
+            activation_func=F.silu,
+            persist_layer_norm=False,
+            use_cpu_initialization=True,
+        )
+        diffar_cfg = DiffARModelConfig(
+            encoder_num_layers=2,
+            decoder_num_layers=2,
+            vocab_size=vocab_size,
+            max_sequence_length=seq_len,
+            diff_block_size=block_size,
+            mask_token_id=vocab_size - 1,
+            position_embedding_type="learned_absolute",
+            share_embeddings_and_output_weights=True,
+            parallel_output=False,
+            attention_backend="dense",
+            decoder_conditioning="fuse+cs+ar",
+            eod_token_id=eod_token_id,
+        )
+        with mock.patch.object(diffar_model_mod, "LNImpl", WrappedTorchNorm):
+            model = DiffARModel(
+                config=TransformerConfig(**cfg_kwargs),
+                encoder_config=TransformerConfig(**cfg_kwargs),
+                diffar_config=diffar_cfg,
+                transformer_impl="local",
+            )
+        model.eval()
+        return model
+
+    @staticmethod
+    def _cpu_mem_buffer_patch():
+        from contextlib import ExitStack, nullcontext
+        from megatron.core import parallel_state, tensor_parallel
+
+        class _CpuBuffer:
+            def get_tensor(self, tensor_shape, dtype, name, mem_alloc_context=None):
+                del name, mem_alloc_context
+                return torch.empty(tensor_shape, dtype=dtype, device="cpu")
+
+        class _CpuCtx:
+            def __init__(self):
+                self._stack = ExitStack()
+            def __enter__(self):
+                self._stack.enter_context(
+                    mock.patch.object(parallel_state, "get_global_memory_buffer", return_value=_CpuBuffer())
+                )
+                self._stack.enter_context(
+                    mock.patch.object(
+                        tensor_parallel.get_cuda_rng_tracker(),
+                        "fork",
+                        side_effect=lambda *a, **kw: nullcontext(),
+                    )
+                )
+                return self
+            def __exit__(self, *exc):
+                return self._stack.__exit__(*exc)
+
+        return _CpuCtx()
+
+    def test_prev_token_ids_and_null_mask(self) -> None:
+        tokens = torch.tensor(
+            [
+                [10, 11, 2, 13, 14, 2, 16, 17],
+                [2, 21, 22, 23, 2, 25, 26, 2],
+            ],
+            dtype=torch.long,
+        )
+        prev_ids, null_mask = build_prev_token_ids_and_null_mask(tokens, eod_token_id=2)
+        self.assertEqual(prev_ids[:, 0].tolist(), [0, 0])
+        self.assertTrue(torch.equal(prev_ids[:, 1:], tokens[:, :-1]))
+        expected_null = torch.tensor(
+            [
+                [True, False, False, True, False, False, True, False],
+                [True, True, False, False, False, True, False, False],
+            ]
+        )
+        self.assertTrue(torch.equal(null_mask, expected_null))
+
+        _, null_disabled = build_prev_token_ids_and_null_mask(tokens, eod_token_id=-2)
+        expected_disabled = torch.zeros_like(expected_null)
+        expected_disabled[:, 0] = True
+        self.assertTrue(torch.equal(null_disabled, expected_disabled))
+
+    def test_fuse_cs_ar_mask_semantics_and_magi_parity(self) -> None:
+        seq_len, block_size = 16, 4
+        allowed = make_decoder_fuse_cs_ar_allowed_mask(seq_len, block_size)
+        self.assertEqual(tuple(allowed.shape), (2 * seq_len, 2 * seq_len))
+        megatron_mask = make_decoder_fuse_cs_ar_attention_mask(seq_len, block_size)
+        self.assertTrue(torch.equal(megatron_mask, ~allowed.unsqueeze(0).unsqueeze(0)))
+
+        # clean -> clean causal, clean -> noisy disallowed
+        self.assertTrue(torch.equal(allowed[:seq_len, :seq_len], torch.tril(torch.ones(seq_len, seq_len, dtype=torch.bool))))
+        self.assertFalse(bool(allowed[:seq_len, seq_len:].any()))
+
+        # noisy -> strictly earlier clean blocks, noisy -> intra-block causal noisy
+        for pos in range(seq_len):
+            block = pos // block_size
+            q_row = seq_len + pos
+            for k in range(seq_len):
+                self.assertEqual(bool(allowed[q_row, k].item()), (k // block_size) < block)
+                self.assertEqual(
+                    bool(allowed[q_row, seq_len + k].item()),
+                    (k // block_size) == block and k <= pos,
+                )
+
+        magi = make_decoder_fuse_cs_ar_magi_attention_mask(seq_len, block_size, batch_size=2)
+        _assert_magi_matches_dense(self, magi, allowed)
+
+        # Offset window parity (clean_seq_len=8, seq_len=4, noisy_position_offset=8)
+        allowed_win = make_decoder_fuse_cs_ar_allowed_mask(
+            4, 4, clean_seq_len=8, noisy_position_offset=8
+        )
+        magi_win = make_decoder_fuse_cs_ar_magi_attention_mask(
+            4, 4, batch_size=2, clean_seq_len=8, noisy_position_offset=8
+        )
+        _assert_magi_matches_dense(self, magi_win, allowed_win)
+
+    def test_fuse_cs_ar_model_zero_leakage_and_loss(self) -> None:
+        from megatron.core.transformer.identity_op import IdentityOp
+        from megatron_diffar.masks import make_causal_clean_encoder_attention_mask
+
+        seq_len, block_size, mask_id = 16, 4, 63
+        model = self._make_tiny_fuse_model(block_size=block_size, seq_len=seq_len)
+        self.assertFalse(model.xattn_needed)
+        for layer in model.decoder.layers:
+            self.assertNotIsInstance(layer.self_attention, IdentityOp)
+            self.assertIsInstance(layer.cross_attention, IdentityOp)
+        sd = model.state_dict()
+        for key in ("fuse_norm.weight", "fuse_proj.weight", "fuse_null_emb"):
+            self.assertIn(key, sd)
+
+        torch.manual_seed(11)
+        clean = torch.randint(3, 55, (2, seq_len), dtype=torch.long)
+        clean[0, 3] = 2
+        clean[1, 9] = 2
+        noisy, masked = sample_noisy_per_block(clean, block_size, mask_id, "random_mask")
+        enc_mask = make_causal_clean_encoder_attention_mask(seq_len, block_size)
+        dec_mask = make_decoder_fuse_cs_ar_attention_mask(seq_len, block_size)
+        prev_ids, prev_null = build_prev_token_ids_and_null_mask(clean, eod_token_id=2)
+
+        with self._cpu_mem_buffer_patch(), torch.no_grad():
+            logits_0 = model(
+                clean, noisy, None, enc_mask, dec_mask,
+                prev_input_ids=prev_ids, prev_is_null=prev_null, lm_labels=None,
+            )
+            noisy_loss_mask = masked.float()
+            dual_labels, dual_mask = _dual_stream_labels_and_loss_mask(clean, noisy_loss_mask)
+            dual_losses = model(
+                clean, noisy, None, enc_mask, dec_mask,
+                prev_input_ids=prev_ids, prev_is_null=prev_null, lm_labels=dual_labels,
+            )
+            loss, num_tokens, report = _dual_stream_loss_func(dual_mask, 0.5, 0.5, dual_losses)
+            self.assertTrue(torch.isfinite(loss))
+            self.assertGreater(int(num_tokens.item()), 0)
+            self.assertIn("diffar clean loss", report)
+            self.assertIn("diffar noisy loss", report)
+
+        # Under suffix masking (block_causal), all tokens >= j in j's block are masked,
+        # so perturbing clean[0, j:] must leave noisy-stream logits at j strictly unchanged.
+        noisy_bc, masked_bc = sample_noisy_per_block(clean, block_size, mask_id, "block_causal")
+        with self._cpu_mem_buffer_patch(), torch.no_grad():
+            logits_bc = model(
+                clean, noisy_bc, None, enc_mask, dec_mask,
+                prev_input_ids=prev_ids, prev_is_null=prev_null, lm_labels=None,
+            )
+        masked_positions = [j for j in range(seq_len) if bool(masked_bc[0, j].item())][:4]
+        self.assertGreaterEqual(len(masked_positions), 1)
+        for j in masked_positions:
+            clean_p = clean.clone()
+            clean_p[0, j:] = (clean_p[0, j:] + 7) % 50 + 3
+            noisy_p = clean_p.masked_fill(masked_bc, mask_id)
+            prev_p, null_p = build_prev_token_ids_and_null_mask(clean_p, eod_token_id=2)
+            with self._cpu_mem_buffer_patch(), torch.no_grad():
+                logits_p = model(
+                    clean_p, noisy_p, None, enc_mask, dec_mask,
+                    prev_input_ids=prev_p, prev_is_null=null_p, lm_labels=None,
+                )
+            self.assertEqual(float((logits_bc[0, j] - logits_p[0, j]).abs().max().item()), 0.0)
+
+    def test_fuse_cs_ar_cached_vs_uncached_parity(self) -> None:
+        import types
+        import megatron_diffar.generate as gen_mod
+        from megatron_diffar.generate import (
+            generate_block_refresh_cached,
+            generate_diffar,
+            generate_stride,
+        )
+
+        class _DummyTok:
+            vocab_size = 63
+            eod = 2
+
+        block_size = 8
+        seq_len = 32
+        prompt_len = 11
+        max_new = 10
+        model = self._make_tiny_fuse_model(block_size=block_size, seq_len=seq_len)
+        torch.manual_seed(77)
+        prompt = torch.randint(3, 55, (2, prompt_len), dtype=torch.long)
+        prompt[0, 0] = 2
+        prompt[0, 7] = 2
+        prompt[0, 9] = 2
+
+        def _run_and_capture(fn):
+            orig = gen_mod._sample_token_synced
+            captured: list[torch.Tensor] = []
+
+            def _recorder(logits, generator, args_, valid_vocab_size):
+                captured.append(logits.detach().float().cpu().clone())
+                return orig(logits, generator, args_, valid_vocab_size)
+
+            gen_mod._sample_token_synced = _recorder
+            try:
+                out = fn()
+            finally:
+                gen_mod._sample_token_synced = orig
+            return out, torch.stack(captured, dim=1)
+
+        with self._cpu_mem_buffer_patch():
+              for stride in (8, 4, 1):
+                args = types.SimpleNamespace(
+                    diffar_decoder_conditioning="fuse+cs+ar",
+                    diffar_clean_compression="none",
+                    diffar_clean_compression_rate=1,
+                    diffar_clean_qformer_use_kv_cache=False,
+                    diffar_attention_backend="dense",
+                    diffar_block_size=block_size,
+                    diffar_mask_token_id=63,
+                    diffar_refresh_mode="block",
+                    diffar_refresh_stride=stride,
+                    sample_max_new_tokens=max_new,
+                    sample_temperature=0.0,
+                    sample_top_k=0,
+                    sample_top_p=1.0,
+                    sample_valid_vocab_size=63,
+                    sample_use_kv_cache=False,
+                    sample_use_encoder_kv_cache=False,
+                    seq_length=seq_len,
+                    seed=19,
+                )
+                ref_out, ref_logits = _run_and_capture(
+                    lambda: generate_diffar(model, prompt, _DummyTok(), args)
+                )
+                if stride == block_size:
+                    cached_out, cached_logits = _run_and_capture(
+                        lambda: generate_block_refresh_cached(model, prompt, _DummyTok(), args)
+                    )
+                else:
+                    cached_out, cached_logits = _run_and_capture(
+                        lambda: generate_stride(model, prompt, _DummyTok(), args)
+                    )
+                self.assertTrue(torch.equal(ref_out, cached_out))
+                max_diff = float((ref_logits[:, :max_new] - cached_logits[:, :max_new]).abs().max().item())
+                self.assertLessEqual(max_diff, 1e-4)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
